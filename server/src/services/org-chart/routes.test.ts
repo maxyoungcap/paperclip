@@ -1,0 +1,194 @@
+import { randomUUID } from 'node:crypto';
+import request from 'supertest';
+import { and, eq } from 'drizzle-orm';
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import { activityLog, agents, companyMemberships, completionContracts, heartbeatRuns, issues, issueThreadInteractions, nativeRunResults, statusDecisions, taskReviewDecisions, workAssessments } from '@paperclipai/db';
+import { ensureHumanRoleDefaultGrants } from '../principal-access-compatibility.js';
+import { orgChartRoutes } from '../../routes/org-chart.js';
+import { describeEmbeddedPostgres, useEmbeddedPostgres, seedCompanyWithBoardAccess, routeApp } from '../../__tests__/helpers/route-test-harness.js';
+
+// The real PostgreSQL and authorization boundary is intentional: uniqueness,
+// rollback, and task privacy cannot be established with a mocked query builder.
+describeEmbeddedPostgres('live org chart API and review evidence', () => {
+  const ctx = useEmbeddedPostgres('paperclip-org-chart-');
+  const oldPrivacy = process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
+  beforeAll(() => { process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = 'enforce'; });
+  afterAll(() => { if (oldPrivacy === undefined) delete process.env.PAPERCLIP_ISSUE_PRIVACY_MODE; else process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = oldPrivacy; });
+  let company: Awaited<ReturnType<typeof seedCompanyWithBoardAccess>>;
+  let foreign: Awaited<ReturnType<typeof seedCompanyWithBoardAccess>>;
+  let workerId: string;
+  let reviserId: string;
+  let taskId: string;
+  let runId: string;
+  const app = () => routeApp(ctx.db, company.actor, orgChartRoutes);
+
+  beforeAll(async () => {
+    company = await seedCompanyWithBoardAccess(ctx.db, 'Live org');
+    foreign = await seedCompanyWithBoardAccess(ctx.db, 'Foreign org');
+    workerId = randomUUID(); reviserId = randomUUID(); taskId = randomUUID(); runId = randomUUID();
+    await ctx.db.insert(agents).values([
+      { id: workerId, companyId: company.companyId, name: 'Original submitter', role: 'ceo', status: 'idle', adapterType: 'codex_local', runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } },
+      { id: reviserId, companyId: company.companyId, name: 'Reviser', reportsTo: workerId, role: 'engineer', status: 'idle', adapterType: 'claude_local' },
+    ]);
+    await ctx.db.insert(issues).values({ id: taskId, companyId: company.companyId, title: 'Reviewed build', status: 'in_review', assigneeAgentId: reviserId, createdByUserId: company.userId, kvLabels: { type: 'build' } });
+    await ctx.db.insert(heartbeatRuns).values({ id: runId, companyId: company.companyId, agentId: workerId, issueId: taskId, scopeKind: 'issue', status: 'succeeded', startedAt: new Date(Date.now() - 600_000), finishedAt: new Date(Date.now() - 300_000), driverKind: 'codex' });
+  });
+
+  it('reads live data through the company route and uses enforced capacity', async () => {
+    const response = await request(app()).get(`/api/companies/${company.companyId}/org-live`).expect(200);
+    expect(response.body.agents.find((a: { agentId: string }) => a.agentId === workerId)).toMatchObject({ capacity: 1, activeCount: 0, availability: { kind: 'now' } });
+  });
+
+  it('rejects cross-company chart access before returning company data', async () => {
+    const response = await request(app()).get(`/api/companies/${foreign.companyId}/org-live`);
+    expect([403, 404]).toContain(response.status);
+    expect(JSON.stringify(response.body)).not.toContain('Foreign org');
+  });
+
+  it('does not resolve a foreign agent through an accessible company path', async () => {
+    const id = randomUUID();
+    await ctx.db.insert(agents).values({ id, companyId: foreign.companyId, name: 'Foreign worker' });
+    await request(app()).get(`/api/companies/${company.companyId}/org-live/${id}`).expect(404);
+  });
+
+  it('records the actual submitter, not the current assignee, and repeats idempotently', async () => {
+    const url = `/api/companies/${company.companyId}/org-live/reviews/${taskId}`;
+    const first = await request(app()).post(url).send({ runId, outcome: 'changes_requested' }).expect(201);
+    const repeated = await request(app()).post(url).send({ runId, outcome: 'changes_requested' }).expect(200);
+    expect(first.body.submitterAgentId).toBe(workerId);
+    expect(repeated.body.id).toBe(first.body.id);
+    const records = await ctx.db.select().from(taskReviewDecisions).where(eq(taskReviewDecisions.runId, runId));
+    expect(records).toHaveLength(1);
+    const audit = await ctx.db.select().from(activityLog).where(and(eq(activityLog.entityId, taskId), eq(activityLog.action, 'issue.org_review_recorded')));
+    expect(audit).toHaveLength(1);
+    await request(app()).post(url).send({ runId, outcome: 'accepted' }).expect(409);
+    const [task] = await ctx.db.select().from(issues).where(eq(issues.id, taskId));
+    expect(task?.status).toBe('in_review');
+    expect(task?.assigneeAgentId).toBe(reviserId);
+  });
+
+  it('counts returns on distinct attempts while exposing task-level decision evidence', async () => {
+    const secondRunId = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values({ id: secondRunId, companyId: company.companyId, agentId: workerId, issueId: taskId, scopeKind: 'issue', status: 'succeeded', startedAt: new Date(Date.now() - 240_000), finishedAt: new Date(Date.now() - 120_000) });
+    await request(app()).post(`/api/companies/${company.companyId}/org-live/reviews/${taskId}`).send({ runId: secondRunId, outcome: 'changes_requested' }).expect(201);
+    const response = await request(app()).get(`/api/companies/${company.companyId}/org-live/${workerId}`).expect(200);
+    expect(response.body.metrics.reworkCount).toBe(2);
+    expect(response.body.reviews.filter((r: { outcome: string }) => r.outcome === 'changes_requested')).toHaveLength(2);
+    expect(response.body.metrics.firstPass).toMatchObject({ accepted: 0, reviewed: 1 });
+  });
+
+  it('does not accept a review for a different task or an unfinished run', async () => {
+    const otherId = randomUUID();
+    await ctx.db.insert(issues).values({ id: otherId, companyId: company.companyId, title: 'Other', createdByUserId: company.userId });
+    await request(app()).post(`/api/companies/${company.companyId}/org-live/reviews/${otherId}`).send({ runId, outcome: 'accepted' }).expect(422);
+    const activeId = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values({ id: activeId, companyId: company.companyId, agentId: reviserId, issueId: otherId, scopeKind: 'issue', status: 'running', startedAt: new Date() });
+    await request(app()).post(`/api/companies/${company.companyId}/org-live/reviews/${otherId}`).send({ runId: activeId, outcome: 'accepted' }).expect(422);
+  });
+
+  it('validates reporting periods rather than silently coercing invalid input', async () => {
+    await request(app()).get(`/api/companies/${company.companyId}/org-live?days=nan`).expect(400);
+    await request(app()).get(`/api/companies/${company.companyId}/org-live/${workerId}?days=999`).expect(400);
+  });
+  it('withholds private task/run details from a company owner without task access', async () => {
+    const privateId = randomUUID(), privateRun = randomUUID();
+    await ctx.db.insert(issues).values({ id: privateId, companyId: company.companyId, title: 'Confidential hidden design',
+      visibility: 'private', privacyRootIssueId: privateId, createdByUserId: 'private-owner', responsibleUserId: 'private-owner', status: 'in_progress' });
+    await ctx.db.insert(heartbeatRuns).values({ id: privateRun, companyId: company.companyId, agentId: workerId,
+      scopeKind: 'issue', issueId: privateId, status: 'running', startedAt: new Date(), driverKind: 'codex' });
+    const chart = await request(app()).get(`/api/companies/${company.companyId}/org-live`).expect(200);
+    const detail = await request(app()).get(`/api/companies/${company.companyId}/org-live/${workerId}`).expect(200);
+    for (const response of [chart, detail]) {
+      const body = JSON.stringify(response.body);
+      expect(body).not.toContain('Confidential hidden design');
+      expect(body).not.toContain(privateId);
+      expect(body).not.toContain(privateRun);
+    }
+    await request(app()).post(`/api/companies/${company.companyId}/org-live/reviews/${privateId}`).send({ runId: privateRun, outcome: 'accepted' }).expect(404);
+  });
+
+  it('uses task mutation permissions for review recording, denying read-only viewers', async () => {
+    const userId = `viewer-${randomUUID()}`;
+    await ctx.db.insert(companyMemberships).values({ companyId: company.companyId, principalType: 'user', principalId: userId, status: 'active', membershipRole: 'viewer' });
+    await ensureHumanRoleDefaultGrants(ctx.db, { companyId: company.companyId, principalId: userId, membershipRole: 'viewer', grantedByUserId: null });
+    const actor = { ...company.actor, userId, memberships: [{ companyId: company.companyId, membershipRole: 'viewer', status: 'active' }] };
+    const viewerApp = routeApp(ctx.db, actor, orgChartRoutes);
+    await request(viewerApp).get(`/api/companies/${company.companyId}/org-live`).expect(200);
+    await request(viewerApp).post(`/api/companies/${company.companyId}/org-live/reviews/${taskId}`).send({ runId, outcome: 'changes_requested' }).expect(403);
+  });
+
+  it('keeps overlapping in-review runtime assignments working and exposes a spare parallel slot', async () => {
+    const agentId = randomUUID(), taskA = randomUUID(), taskB = randomUUID();
+    await ctx.db.insert(agents).values({ id: agentId, companyId: company.companyId, name: 'Parallel', role: 'engineer', runtimeConfig: { heartbeat: { maxConcurrentRuns: 3 } } });
+    await ctx.db.insert(issues).values([
+      { id: taskA, companyId: company.companyId, title: 'Live review', status: 'in_review', assigneeAgentId: agentId },
+      { id: taskB, companyId: company.companyId, title: 'Live build', status: 'in_progress', assigneeAgentId: agentId },
+      { companyId: company.companyId, title: 'Unrelated blocked assignment', status: 'blocked', assigneeAgentId: agentId, unblockDescriptor: { owner: 'board', action: 'A separate approval' } },
+    ]);
+    await ctx.db.insert(heartbeatRuns).values([taskA, taskB].map(issueId => ({ companyId: company.companyId, agentId, issueId, scopeKind: 'issue' as const, status: 'running', startedAt: new Date(Date.now() - 60_000) })));
+    const chart = await request(app()).get(`/api/companies/${company.companyId}/org-live`).expect(200);
+    const parallel = chart.body.agents.find((a: { agentId: string }) => a.agentId === agentId);
+    expect(parallel).toMatchObject({ status: 'working', activeCount: 2, capacity: 3, availability: { kind: 'now' } });
+    expect(parallel.activeTasks).toHaveLength(2);
+    const detail = await request(app()).get(`/api/companies/${company.companyId}/org-live/${agentId}`).expect(200);
+    expect(detail.body.assignments.filter((a: { status: string }) => a.status === 'running')).toHaveLength(2);
+  });
+
+  it('reuses attributable native completion reviews and deduplicates equivalent source attempts', async () => {
+    const issueId = randomUUID(), nativeRunId = randomUUID(), contractId = randomUUID(), resultId = randomUUID(), assessmentId = randomUUID(), decisionId = randomUUID();
+    const companyId = company.companyId, submittedAt = new Date(Date.now() - 600_000), decidedAt = new Date();
+    await ctx.db.insert(issues).values({ id: issueId, companyId, title: 'Native completion', status: 'done', assigneeAgentId: workerId, createdByUserId: company.userId });
+    await ctx.db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1, schemaVersion: '1', policyVersion: 'fixture', risk: 'low', completionAuthority: 'human', incompleteCriteriaPolicy: 'review', contractJson: {}, canonicalSha256: 'a'.repeat(64), createdByActorType: 'user', createdByActorId: company.userId });
+    await ctx.db.insert(heartbeatRuns).values({ id: nativeRunId, companyId, agentId: workerId, issueId, nativeIssueId: issueId, scopeKind: 'issue', runtimeMode: 'native', completionContractId: contractId, status: 'succeeded', startedAt: new Date(Date.now() - 1_200_000), finishedAt: submittedAt });
+    await ctx.db.insert(nativeRunResults).values({ id: resultId, companyId, issueId, runId: nativeRunId, completionContractId: contractId, serverFingerprint: 'fixture', schemaStatus: 'accepted', resultJson: {}, canonicalSha256: 'b'.repeat(64) });
+    await ctx.db.insert(workAssessments).values({ id: assessmentId, companyId, issueId, runId: nativeRunId, contractId, resultId, triggerKind: 'completion', triggerActorCompanyId: companyId, priorIssueStatus: 'in_progress', priorStatusVersion: 0, policyVersion: 'fixture', assessmentJson: {}, inputDigest: 'fixture' });
+    await ctx.db.insert(statusDecisions).values({ id: decisionId, companyId, issueId, runId: nativeRunId, assessmentId, decisionVersion: 1, policyVersion: 'fixture', fromStatus: 'in_progress', toStatus: 'in_review', reasonCode: 'external_verification_required', decisionJson: {}, decisionDigest: 'fixture', applicationState: 'applied', appliedAt: submittedAt });
+    for (let n = 0; n < 2; n++) await ctx.db.insert(issueThreadInteractions).values({ companyId, issueId, kind: 'request_confirmation', status: 'accepted', sourceRunId: nativeRunId, createdByAgentId: workerId, resolvedByAgentId: reviserId, createdAt: submittedAt, resolvedAt: decidedAt,
+      payload: { version: 1, prompt: 'Review completion', acceptLabel: 'Approve completion', rejectLabel: 'Continue work', target: { type: 'custom', key: 'native_completion_review', revisionId: decisionId, label: 'Completion decision' } } });
+    const detail = await request(app()).get(`/api/companies/${companyId}/org-live/${workerId}`).expect(200);
+    expect(detail.body.reviews.filter((review: { taskId: string }) => review.taskId === issueId)).toHaveLength(1);
+    expect(detail.body.metrics.firstPass).toMatchObject({ accepted: 1, reviewed: 2 });
+    await request(app()).post(`/api/companies/${companyId}/org-live/reviews/${issueId}`).send({ runId: nativeRunId, outcome: 'accepted' }).expect(409);
+    // The submission can predate the report period while its review is recent.
+    await ctx.db.update(heartbeatRuns).set({ startedAt: new Date(Date.now() - 46 * 86_400_000), finishedAt: new Date(Date.now() - 45 * 86_400_000) }).where(eq(heartbeatRuns.id, nativeRunId));
+    await ctx.db.update(issueThreadInteractions).set({ createdAt: new Date(Date.now() - 45 * 86_400_000) }).where(eq(issueThreadInteractions.issueId, issueId));
+    await ctx.db.update(issues).set({ assigneeAgentId: reviserId }).where(eq(issues.id, issueId));
+    const oldSubmission = await request(app()).get(`/api/companies/${companyId}/org-live/${workerId}`).expect(200);
+    expect(oldSubmission.body.metrics.firstPass).toMatchObject({ accepted: 1, reviewed: 2 });
+    expect(oldSubmission.body.reviews.filter((review: { taskId: string }) => review.taskId === issueId)).toHaveLength(1);
+    const priorRunId = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values({ id: priorRunId, companyId, agentId: reviserId, issueId, scopeKind: 'issue', status: 'succeeded', startedAt: new Date(Date.now() - 48 * 86_400_000), finishedAt: new Date(Date.now() - 47 * 86_400_000) });
+    await ctx.db.insert(taskReviewDecisions).values({ companyId, issueId, runId: priorRunId, submitterAgentId: reviserId, reviewerType: 'user', reviewerId: company.userId, outcome: 'changes_requested', submittedAt: new Date(Date.now() - 47 * 86_400_000), decidedAt: new Date(Date.now() - 46 * 86_400_000) });
+    const historicalCycle = await request(app()).get(`/api/companies/${companyId}/org-live/${workerId}`).expect(200);
+    expect(historicalCycle.body.metrics.firstPass).toMatchObject({ accepted: 0, reviewed: 1 });
+    const chartCycle = await request(app()).get(`/api/companies/${companyId}/org-live`).expect(200);
+    expect(chartCycle.body.agents.find((agent: { agentId: string }) => agent.agentId === workerId).quality.firstPass).toEqual(historicalCycle.body.metrics.firstPass);
+
+
+    // Bound a native-heavy read just as a manual-heavy read is bounded. Duplicate
+    // source receipts are intentional here; dropped later evidence is unknowable.
+    const payload = { version: 1, prompt: 'Review completion', target: { type: 'custom', key: 'native_completion_review', revisionId: decisionId, label: 'Completion decision' } } as const;
+    for (let offset = 0; offset < 5000; offset += 200) await ctx.db.insert(issueThreadInteractions).values(Array.from({ length: 200 }, () => ({ companyId, issueId, kind: 'request_confirmation', status: 'accepted', sourceRunId: nativeRunId, createdByAgentId: workerId, resolvedByAgentId: reviserId, createdAt: submittedAt, resolvedAt: decidedAt, payload })));
+    const capped = await request(app()).get(`/api/companies/${companyId}/org-live/${workerId}`).expect(200);
+    expect(capped.body.metrics.firstPass).toBeNull();
+    expect(capped.body.metrics.reworkCount).toBeNull();
+    expect(capped.body.metrics.reworkCoverage).toBe('incomplete');
+
+  });
+
+  it('does not advertise a free slot when an enforced daily admission cap prevents starts', async () => {
+    const agentId = randomUUID();
+    await ctx.db.insert(agents).values({ id: agentId, companyId: company.companyId, name: 'Daily capped', runtimeConfig: { heartbeat: { maxConcurrentRuns: 2, maxDailyRuns: 0 } } });
+    const response = await request(app()).get(`/api/companies/${company.companyId}/org-live`).expect(200);
+    expect(response.body.agents.find((a: { agentId: string }) => a.agentId === agentId).availability).toMatchObject({ kind: 'paused' });
+  });
+
+  it('keeps all recorded task-type choices available while a metric breakdown is selected', async () => {
+    const id = randomUUID();
+    await ctx.db.insert(issues).values({ id, companyId: company.companyId, title: 'Documentation sample', kvLabels: { type: 'docs' } });
+    await ctx.db.insert(heartbeatRuns).values({ companyId: company.companyId, agentId: workerId, issueId: id, scopeKind: 'issue', status: 'succeeded', startedAt: new Date(Date.now() - 120_000), finishedAt: new Date(Date.now() - 60_000) });
+    const response = await request(app()).get(`/api/companies/${company.companyId}/org-live/${workerId}?taskType=build`).expect(200);
+    expect(response.body.taskTypes).toEqual(['build', 'docs']);
+  });
+
+});

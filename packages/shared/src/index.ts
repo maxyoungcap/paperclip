@@ -3191,3 +3191,5 @@ export { antigravitySwarmAvailable, antigravitySwarmWorkModeAllows, isAntigravit
 export * from "./cloud-inference.js";
 export * from "./upstream-failure-codes.js";
 export * from "./headless/index.js";
+export { recordOrgReviewSchema } from './validators/org-chart.js';
+export type { OrgAvailability, OrgWorkMetrics, OrgAssignment, OrgLiveAgent, OrgReview, OrgLiveChart, OrgAgentDetail } from './types/org-chart.js';
