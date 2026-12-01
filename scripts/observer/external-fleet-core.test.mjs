@@ -6,6 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { observeExternalFleet } from './external-fleet-core.ts';
+import * as core from './external-fleet-core.ts';
 
 const id = '11111111-1111-4111-8111-111111111111';
 const attempt = '22222222-2222-4222-8222-222222222222';
@@ -216,5 +217,79 @@ test('OB4 rejects an ancestor replaced by an outside FIFO before open, using non
 test('OB4 rejects outside regular leaf stat captured after an ancestor swap, before any outside content read', async () => {
   await swapFixture('regular', 'before-leaf-stat', async (input, io) => {
     await assert.rejects(() => observeExternalFleet(input, io), /UNSAFE_PATH/);
+  });
+});
+
+const partial = async (input, io) => {
+  assert.equal(typeof core.observeExternalFleetPartial, 'function', 'separate partial entrypoint is required');
+  return core.observeExternalFleetPartial(input, io);
+};
+async function peer(input, root) {
+  await mkdir(join(root, 'peer'));
+  await writeFile(join(root, 'peer/receipt.json'), JSON.stringify({ pid: 456, startedUTC: stamp(now - 10000) }));
+  await writeFile(join(root, 'peer/worker.jsonl'), [init(), use(), result()].map(JSON.stringify).join('\n'));
+  input.enrollment.push({ ...input.enrollment[0], externalAgentId: oldSession, attemptId: session,
+    lane: 'peer', receiptPath: 'peer/receipt.json', logPath: 'peer/worker.jsonl', reportsToExternalAgentId: id });
+  input.processes.push({ pid: 456, startedAt: now - 10000, identityMatched: true });
+}
+test('partial preserves a resolved child and its actual parent UUID when parent attempt is unresolved', async () => {
+  await fixture([init(), use(), result()], async (input, root) => {
+    await peer(input, root); input.enrollment[0].attemptId = null; input.enrollment[0].receiptRef = null;
+    const out = await partial(input);
+    assert.deepEqual(out.batch.coverage, { complete: false, enrolledCount: 2, observedCount: 1 });
+    assert.equal(out.batch.observations[0].externalAgentId, oldSession);
+    assert.equal(out.batch.observations[0].reportsToExternalAgentId, id);
+    assert.equal(out.batch.observations[0].state, 'working');
+    assert.deepEqual(out.omissions, [{ externalAgentId: id, code: 'ATTEMPT_UNRESOLVED' }]);
+    await assert.rejects(() => observeExternalFleet(input), /INVALID_ENROLLMENT/);
+  });
+});
+test('partial isolates malformed receipt from a good peer without changing strict failure semantics', async () => {
+  await fixture([init(), use(), result()], async (input, root) => {
+    await peer(input, root); await writeFile(join(root, 'lane/receipt.json'), '{');
+    const out = await partial(input);
+    assert.deepEqual(out.batch.coverage, { complete: false, enrolledCount: 2, observedCount: 1 });
+    assert.equal(out.batch.observations[0].reportsToExternalAgentId, id);
+    assert.deepEqual(out.omissions, [{ externalAgentId: id, code: 'EVIDENCE_INVALID' }]);
+    assert.doesNotMatch(JSON.stringify(out), /receiptPath|logPath|SECRET|observer-core-/);
+    await assert.rejects(() => observeExternalFleet(input), /EVIDENCE_INVALID/);
+  });
+});
+test('partial full-roster complete output matches strict parser, and unavailable nodes can all be omitted', async () => {
+  await fixture([init(), use(), result()], async (input, root) => {
+    await peer(input, root);
+    assert.deepEqual((await partial(input)).batch, await observeExternalFleet(input));
+    await rm(join(root, 'lane/receipt.json')); await rm(join(root, 'peer/receipt.json'));
+    const out = await partial(input);
+    assert.deepEqual(out.batch.coverage, { complete: false, enrolledCount: 2, observedCount: 0 });
+    assert.deepEqual(out.omissions.map(x => x.code), ['EVIDENCE_UNAVAILABLE', 'EVIDENCE_UNAVAILABLE']);
+  });
+});
+test('partial validates the whole roster before I/O and never turns unsafe paths/access/programming faults into coverage', async () => {
+  await fixture([init()], async (input, root) => {
+    const broken = structuredClone(input); broken.enrollment[0].reportsToExternalAgentId = oldSession;
+    let calls = 0;
+    await assert.rejects(() => partial(broken, { realpath: () => { calls++; throw Error('NO_IO'); } }), /INVALID_ENROLLMENT/);
+    assert.equal(calls, 0);
+    await assert.rejects(() => partial(input, { realpath: async () => { throw Error('ROOT_PROGRAMMING_FAULT'); } }), /ROOT_PROGRAMMING_FAULT/);
+    input.enrollment[0].logPath = '../private';
+    await assert.rejects(() => partial(input), /UNSAFE_PATH/);
+    input.enrollment[0].logPath = 'lane/worker.jsonl';
+    for (const error of [Object.assign(new Error('PRIVATE_ACCESS'), { code: 'EACCES' }), new Error('PROGRAMMING_FAULT')]) {
+      const io = { lstat, realpath, open: async () => { throw error; } };
+      await assert.rejects(() => partial(input, io), error.code ? /EVIDENCE_ACCESS_DENIED/ : /PROGRAMMING_FAULT/);
+    }
+    await symlink(join(root, 'lane'), join(root, 'alias'));
+    input.enrollment[0].logPath = 'alias/worker.jsonl';
+    await assert.rejects(() => partial(input), /UNSAFE_PATH/);
+  });
+});
+
+test('partial resolved launch still requires a genuine receipt UUID before any I/O', async () => {
+  await fixture([init()], async input => {
+    input.enrollment[0].receiptRef = null;
+    let reads = 0;
+    await assert.rejects(() => partial(input, { realpath: async () => { reads++; throw Error('NO_IO'); } }), /INVALID_ENROLLMENT/);
+    assert.equal(reads, 0);
   });
 });
