@@ -11,7 +11,7 @@ import { queryKeys } from '../../lib/queryKeys';
 import { orgChartApi } from '../../api/org-chart';
 
 vi.mock('../../api/org-chart', () => ({ orgChartApi: { chart: vi.fn() } }));
-vi.mock('../../lib/router', () => ({ useLocation: () => ({ search: '' }), Link: ({ to, children }: { to: string; children: React.ReactNode }) => <a href={to}>{children}</a> }));
+vi.mock('../../lib/router', () => ({ useLocation: () => ({ search: '' }), Link: ({ to, children, onClick }: { to: string; children: React.ReactNode; onClick?: React.MouseEventHandler }) => <a href={to} onClick={event => { event.preventDefault(); onClick?.(event); }}>{children}</a> }));
 vi.mock('../../context/CompanyContext', () => ({ useCompany: () => ({ selectedCompanyId: 'company-1' }) }));
 vi.mock('../../context/BreadcrumbContext', () => ({ useBreadcrumbs: () => ({ setBreadcrumbs: () => {} }) }));
 vi.mock('../../hooks/useCloudInstance', () => ({ useCloudInstance: () => false }));
@@ -39,6 +39,7 @@ describe('live org chart evidence', () => {
   let root: Root;
   let container: HTMLDivElement;
   beforeEach(() => {
+    agents[0].adapterConfig = {};
     client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
     client.setQueryData(key, chart);
     store = createConnectivityStore({ browserOnline: true, probe: async () => ({ reachable: true }) });
@@ -96,4 +97,41 @@ describe('live org chart evidence', () => {
     expect(card().textContent).toContain('Available now');
     expect(availableCount()).toBe('1');
   });
+  it('shows configured model and honest missing operational fields inline', async () => {
+    agents[0].adapterConfig = { model: 'explicit-long-model' };
+    await render();
+    expect(card().textContent).toContain('Configured:');
+    expect(card().textContent).toContain('explicit-long-model');
+    expect(card().textContent).toContain('Recorded billing: Not reported');
+    expect(card().textContent).toContain('Remaining allowance: Not reported');
+    expect(card().textContent).toContain('Resets: Not reported');
+    expect(card().textContent).toContain('Idle reason not recorded');
+    expect(card().textContent).not.toContain('First pass unknown');
+  });
+
+  it('keeps zero allowance, separate reset and current task links, but withholds stale operational facts', async () => {
+    const tasks = [1, 2, 3].map(n => ({ taskId: `task-${n}`, identifier: `OPS-${n}`, title: `Current task ${n}`, runId: null, status: 'todo', startedAt: null, finishedAt: null, blocker: null, canReview: false, taskType: null }));
+    client.setQueryData(key, { ...chart, agents: [{ ...chart.agents[0], operations: {
+      billing: { kind: 'mixed', basis: 'recorded_run', observedAt: 2_000 },
+      allowance: { state: 'reported', remainingLabel: null, remainingPercent: 0, resetsAt: 2_000_000_000_000, observedAt: 2_000, reason: null, shared: true },
+      idleReason: 'Waiting for a recorded assignment', currentTasks: tasks,
+    } }] });
+    await render();
+    expect(card().textContent).toContain('Recorded billing: Mixed');
+    expect(card().textContent).toContain('Remaining allowance: 0%');
+    expect(card().textContent).toContain('Shared account');
+    expect(card().querySelector('time')?.getAttribute('datetime')).toBe(new Date(2_000_000_000_000).toISOString());
+    const links = card().querySelectorAll('a');
+    expect([...links].map(link => link.getAttribute('href'))).toEqual(['/issues/OPS-1', '/issues/OPS-2']);
+    await act(async () => links[0].dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
+    expect(card().getAttribute('aria-expanded')).toBe('false');
+    expect(card().textContent).toContain('View all 3 tasks');
+    const originalCard = card();
+    await act(async () => store.setBrowserOnline(false));
+    expect(card()).toBe(originalCard);
+    expect(card().textContent).toContain('Remaining allowance: Not reported');
+    expect(card().textContent).not.toContain('Remaining allowance: 0%');
+    expect(card().textContent).not.toContain('Waiting for a recorded assignment');
+  });
+
 });

@@ -379,6 +379,11 @@ describe("openapi routes", () => {
       expect(operation.description).toContain("company_scope:read");
       expect(operation.responses).toHaveProperty("403");
     }
+    const card = chart.responses[200].content['application/json'].schema.properties.agents.items;
+    expect(card.required ?? []).not.toContain('operations');
+    expect(card.properties.operations.properties.billing.properties.kind.enum).toContain('subscription_overage');
+    expect(card.properties.operations.properties.allowance.properties.state.enum).toContain('unknown');
+    expect(card.properties.operations.properties.currentTasks.type).toBe('array');
     expect(detail.parameters.find((p: any) => p.name === "taskType").schema.maxLength).toBe(128);
     expect(review.requestBody.content["application/json"].schema).toMatchObject({
       additionalProperties: false, required: ["runId", "outcome"],

@@ -5958,7 +5958,7 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
 .routine-table-grid { display: grid; align-items: center; gap: calc(var(--spacing) * 3); }
 
 /* Live work cards use existing semantic tokens and stable, fixed geometry. */
-:root { --org-live-summary-height: 100px; --org-live-initial-zoom-min: 0.75; }
+:root { --org-live-card-height: 256px; --org-live-summary-height: 100px; --org-live-initial-zoom-min: 0.75; }
 .org-chart-agent-card.org-live-agent-card { display: flex; flex-direction: column; gap: var(--spacing); padding: calc(var(--spacing) * 3); background: var(--card); border-radius: var(--radius-lg); }
 .org-live-summary { z-index: calc(var(--org-toolbar-layer) - 1); min-height: var(--org-live-summary-height); }
 .org-live-status[data-status="working"] { color: var(--status-agent-running); }
@@ -5966,3 +5966,7 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
 .org-live-status[data-status="paused"], .org-live-status[data-status="error"] { color: var(--destructive); }
 
 @media (max-width: 767px) { :root { --org-live-summary-height: 164px; } }
+
+/* Same fixed dimensions feed chart geometry and the live card; long facts stay bounded. */
+.org-live-agent-card .org-operation-line { min-width: 0; flex-shrink: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-xs); line-height: var(--text-xs--line-height); }
+.org-live-agent-card .org-operation-tasks { min-width: 0; margin-top: auto; }

@@ -33,6 +33,27 @@ export interface OrgAssignment {
   canReview: boolean;
 }
 
+/** Recorded card facts only; no provider refresh is performed by org reads. */
+export interface OrgAgentOperations {
+  billing: {
+    kind: 'metered_api' | 'subscription_included' | 'subscription_overage' | 'credits' | 'fixed' | 'mixed' | 'unknown';
+    basis: 'recorded_run' | 'unavailable';
+    observedAt: number | null;
+  };
+  allowance: {
+    state: 'reported' | 'stale' | 'unknown' | 'unsupported';
+    remainingLabel: string | null;
+    remainingPercent: number | null;
+    /** UTC epoch milliseconds, independent of availability ETA. */
+    resetsAt: number | null;
+    observedAt: number | null;
+    reason: string | null;
+    shared: boolean | null;
+  };
+  idleReason: string | null;
+  currentTasks: OrgAssignment[];
+}
+
 export interface OrgLiveAgent {
   agentId: string;
   status: 'available' | 'working' | 'blocked' | 'paused' | 'error' | 'unknown';
@@ -42,6 +63,7 @@ export interface OrgLiveAgent {
   activeTasks: OrgAssignment[];
   availability: OrgAvailability;
   quality?: Pick<OrgWorkMetrics, 'firstPass' | 'reworkCount'>;
+  operations?: OrgAgentOperations;
 }
 
 export interface OrgReview {

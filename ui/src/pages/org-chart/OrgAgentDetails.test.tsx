@@ -128,4 +128,43 @@ describe('org detail evidence and run navigation', () => {
     expect(legacy.textContent).toContain('Legacy review with unknown owner');
     expect(legacy.querySelector('a[href*="/runs/"]')).toBeNull();
   });
+  it('shows every authorized current operational task in the existing drawer', async () => {
+    const data = detail();
+    data.agent.operations = {
+      billing: { kind: 'unknown', basis: 'unavailable', observedAt: null },
+      allowance: { state: 'unknown', remainingLabel: null, remainingPercent: null, resetsAt: null, observedAt: null, reason: null, shared: null },
+      idleReason: null,
+      currentTasks: [1, 2, 3].map(n => ({ taskId: `current-${n}`, identifier: `OPS-${n}`, title: `Operational task ${n}`, runId: null, status: 'todo', startedAt: null, finishedAt: null, blocker: null, canReview: false, taskType: null })),
+    };
+    client.setQueryData(key, data);
+    await render();
+    for (const n of [1, 2, 3]) expect(document.querySelector(`a[href="/issues/OPS-${n}"]`)?.textContent).toBe(`Operational task ${n}`);
+    expect(document.body.textContent).toContain('Work and review quality');
+  });
+
+  it('filters appended current tasks by the selected task type and restores them when cleared', async () => {
+    const data = detail();
+    const tasks = ['docs', 'build'].map(type => ({ taskId: `current-${type}`, identifier: `OPS-${type}`, title: `Current ${type} task`, taskType: type, runId: null, status: 'todo', startedAt: null, finishedAt: null, blocker: null, canReview: false }));
+    data.taskTypes = ['docs', 'build'];
+    data.agent.operations = {
+      billing: { kind: 'unknown', basis: 'unavailable', observedAt: null },
+      allowance: { state: 'unknown', remainingLabel: null, remainingPercent: null, resetsAt: null, observedAt: null, reason: null, shared: null },
+      idleReason: null, currentTasks: tasks,
+    };
+    data.assignments = [tasks[0]];
+    client.setQueryData(key, data);
+    client.setQueryData([...orgLiveKey('company-1'), 'agent', 'agent-b', 7, 'docs'], data);
+    await render();
+    const section = () => document.querySelector('[aria-label="Active and queued assignments"]')!;
+    expect(section().textContent).toContain('Current docs task');
+    expect(section().textContent).toContain('Current build task');
+    const select = document.querySelector('select')!;
+    await act(async () => { select.value = 'docs'; select.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(section().textContent).toContain('Current docs task');
+    expect(section().textContent).not.toContain('Current build task');
+    await act(async () => { select.value = ''; select.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(section().textContent).toContain('Current docs task');
+    expect(section().textContent).toContain('Current build task');
+  });
+
 });

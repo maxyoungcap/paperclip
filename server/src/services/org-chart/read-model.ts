@@ -11,6 +11,7 @@ import { readTaskDrain } from '../task-admission.js';
 import { notFound } from '../../errors.js';
 import { calculateMetrics, distinctReviews, type RunEvidence } from './metrics.js';
 import { forecastAvailability } from './availability.js';
+import { buildOrgAgentOperations, readRecordedBilling } from './operations.js';
 import { nativeReviews, nativeReviewRunIds } from './reviews.js';
 
 const MAX_RUNS = 5000;
@@ -61,7 +62,7 @@ export async function readOrgChart(db: Db, actor: AuthorizationActor, companyId:
   const runIds = [...new Set(rawRuns.flatMap((run, index) => runAllowed[index] && run.issueId ? [run.issueId] : []))];
   const taskRows = await db.select(taskFields).from(issues).where(and(eq(issues.companyId, companyId), isNull(issues.hiddenAt), await issueReadSqlCondition(db, actor),
     or(runIds.length ? inArray(issues.id, runIds) : undefined,
-      and(inArray(issues.status, ['todo', 'in_progress', 'in_review', 'blocked']),
+      and(inArray(issues.status, ['backlog', 'todo', 'in_progress', 'in_review', 'blocked']),
         selectedId ? eq(issues.assigneeAgentId, selectedId) : inArray(issues.assigneeAgentId, [...agentById.keys()])))))
     .limit(MAX_TASKS + 1);
   const tasks = taskRows.slice(0, MAX_TASKS), taskById = new Map(tasks.map(task => [task.id, task]));
@@ -91,6 +92,10 @@ export async function readOrgChart(db: Db, actor: AuthorizationActor, companyId:
   for (const run of rawRuns) { const list = runsByAgent.get(run.agentId) ?? []; list.push(run); runsByAgent.set(run.agentId, list); }
   const assignedByAgent = new Map<string, typeof tasks>();
   for (const task of tasks) if (task.assigneeAgentId) { const list = assignedByAgent.get(task.assigneeAgentId) ?? []; list.push(task); assignedByAgent.set(task.assigneeAgentId, list); }
+  const billing = await readRecordedBilling(db, actor, companyId, [...agentById.keys()],
+    rawRuns.filter(run => agentById.has(run.agentId) && !!normalized.get(run.id)?.taskId).map(run => run.id), period, truncated);
+  if (billing.incomplete) coverage.push('Recorded billing evidence is incomplete and has been withheld.');
+  coverage.push('Billing describes readable recorded runs in the selected period, not a current subscription plan. Provider allowance has no authorized passive observation.');
   const startsHeld = isProcessRunAdmissionClosed() || readTaskDrain(new Date(now)) !== null || (worktree && !cutoff)
     || isTruthyRuntimeEnvValue(process.env.PAPERCLIP_DATABASE_RESTORE_IN_PROGRESS) || isTruthyRuntimeEnvValue(process.env.PAPERCLIP_RESTORE_IN_PROGRESS);
   const chartAgents: OrgLiveAgent[] = visibleAgents.map(agent => {
@@ -115,7 +120,16 @@ export async function readOrgChart(db: Db, actor: AuthorizationActor, companyId:
         taskType: taskType(blocked.kvLabels), status: 'blocked', startedAt: null, finishedAt: null,
         blocker: blocked.unblockDescriptor?.action ?? 'Recorded task blocker', canReview: false });
     }
-    return { agentId: agent.id, status, capacity, activeCount: active.length, queuedCount: queued.length, activeTasks, availability };
+    const operations = buildOrgAgentOperations({ billing: billing.byAgent.get(agent.id), status, fresh,
+      active: active.map(assignment), queued: queued.map(assignment),
+      assigned: assigned.filter(task => ['backlog', 'todo', 'in_progress', 'in_review', 'blocked'].includes(task.status)).map(task => ({ runId: null, taskId: task.id, identifier: task.identifier, title: task.title,
+        taskType: taskType(task.kvLabels), status: task.status === 'blocked' ? 'blocked' : `${task.status} (assigned, not queued)`,
+        startedAt: null, finishedAt: null, blocker: task.status === 'blocked' ? task.unblockDescriptor?.action ?? 'Recorded task blocker' : null, canReview: false })),
+      // Raw error/pause text may contain private diagnostics. Use only controlled policy reasons here.
+      schedulingReason: startsHeld ? 'Run starts are temporarily held.' : dailyCap ? 'A recorded daily admission limit prevents starts.'
+        : !policy.wakeOnDemand ? 'On-demand work is disabled.' : null,
+    });
+    return { agentId: agent.id, status, capacity, activeCount: active.length, queuedCount: queued.length, activeTasks, availability, operations };
   });
   if (!selectedId) {
     // Cards receive only aggregate quality, never review histories. Both sources

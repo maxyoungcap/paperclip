@@ -34,7 +34,11 @@ export function OrgAgentDetails({ companyId, agent, days, onClose }: { companyId
   });
   const data = query.data;
   const taskById = useMemo(() => new Map(data?.assignments.flatMap(item => item.taskId ? [[item.taskId, item] as const] : []) ?? []), [data?.assignments]);
-  const active = data?.assignments.filter(item => item.status === 'running' || item.status === 'queued' || !item.runId) ?? [];
+  const active = useMemo(() => {
+    const assignments = data?.assignments.filter(item => item.status === 'running' || item.status === 'queued' || !item.runId) ?? [];
+    const represented = new Set(assignments.map(item => item.taskId));
+    return [...assignments, ...(data?.agent.operations?.currentTasks ?? []).filter(item => item.taskId && !represented.has(item.taskId) && (!taskType || item.taskType === taskType))];
+  }, [data?.assignments, data?.agent.operations?.currentTasks, taskType]);
   const history = data?.assignments.filter(item => item.runId && item.status !== 'running' && item.status !== 'queued') ?? [];
   function runLink(runId: string, agentId = agent.id) {
     return <Link className="underline underline-offset-2" to={`/agents/${agentId}/runs/${runId}`}>Inspect run</Link>;

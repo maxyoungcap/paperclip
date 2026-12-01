@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import request from 'supertest';
 import { and, eq } from 'drizzle-orm';
-import { afterAll, beforeAll, expect, it } from 'vitest';
-import { activityLog, agents, companyMemberships, completionContracts, heartbeatRuns, issues, issueThreadInteractions, nativeRunResults, statusDecisions, taskReviewDecisions, workAssessments } from '@paperclipai/db';
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { activityLog, agents, costEvents, companyMemberships, completionContracts, heartbeatRuns, issues, issueThreadInteractions, nativeRunResults, statusDecisions, taskReviewDecisions, workAssessments } from '@paperclipai/db';
 import { ensureHumanRoleDefaultGrants } from '../principal-access-compatibility.js';
 import { orgChartRoutes } from '../../routes/org-chart.js';
 import { describeEmbeddedPostgres, useEmbeddedPostgres, seedCompanyWithBoardAccess, routeApp } from '../../__tests__/helpers/route-test-harness.js';
@@ -251,6 +251,75 @@ describeEmbeddedPostgres('live org chart API and review evidence', () => {
     await ctx.db.insert(heartbeatRuns).values({ companyId: company.companyId, agentId: workerId, issueId: id, scopeKind: 'issue', status: 'succeeded', startedAt: new Date(Date.now() - 120_000), finishedAt: new Date(Date.now() - 60_000) });
     const response = await request(app()).get(`/api/companies/${company.companyId}/org-live/${workerId}?taskType=build`).expect(200);
     expect(response.body.taskTypes).toEqual(['build', 'docs']);
+  });
+
+  it('operations billing excludes private, mismatched, foreign and old receipts while preserving overage', async () => {
+    const c = await seedCompanyWithBoardAccess(ctx.db, 'Operations billing');
+    const a = randomUUID(), b = randomUUID(), task = randomUUID(), secret = randomUUID(), run = randomUUID(), privateRun = randomUUID(), otherRun = randomUUID();
+    await ctx.db.insert(agents).values([{ id: a, companyId: c.companyId, name: 'Visible billing' }, { id: b, companyId: c.companyId, name: 'Overage billing' }]);
+    await ctx.db.insert(issues).values([{ id: task, companyId: c.companyId, title: 'Visible operations task', assigneeAgentId: a, status: 'in_progress' },
+      { id: secret, companyId: c.companyId, title: 'Secret operations task', visibility: 'private', privacyRootIssueId: secret, createdByUserId: 'another-owner', responsibleUserId: 'another-owner', status: 'in_progress' }]);
+    await ctx.db.insert(heartbeatRuns).values([{ id: run, companyId: c.companyId, agentId: a, issueId: task, scopeKind: 'issue', status: 'running', startedAt: new Date(Date.now() - 60_000) },
+      { id: privateRun, companyId: c.companyId, agentId: a, issueId: secret, scopeKind: 'issue', status: 'running', startedAt: new Date() },
+      { id: otherRun, companyId: c.companyId, agentId: b, issueId: task, scopeKind: 'issue', status: 'succeeded', startedAt: new Date(Date.now() - 60_000), finishedAt: new Date() }]);
+    const at = new Date(Date.now() - 1000);
+    const receipt = { companyId: c.companyId, agentId: a, provider: 'recorded-provider', model: 'recorded-model', costCents: 98765, occurredAt: at };
+    await ctx.db.insert(costEvents).values([
+      { ...receipt, heartbeatRunId: run, issueId: task, billingType: 'subscription_included' },
+      { ...receipt, heartbeatRunId: privateRun, issueId: secret, billingType: 'metered_api' },
+      { ...receipt, heartbeatRunId: run, issueId: secret, billingType: 'credits' },
+      { ...receipt, heartbeatRunId: otherRun, issueId: task, billingType: 'fixed' },
+      { ...receipt, companyId: foreign.companyId, heartbeatRunId: run, issueId: task, billingType: 'metered_api' },
+      { ...receipt, heartbeatRunId: run, issueId: task, billingType: 'metered_api', occurredAt: new Date(Date.now() - 3 * 86_400_000) },
+      { ...receipt, agentId: b, heartbeatRunId: otherRun, issueId: task, billingType: 'subscription_overage' },
+    ]);
+    const get = () => request(routeApp(ctx.db, c.actor, orgChartRoutes)).get(`/api/companies/${c.companyId}/org-live?days=1`);
+    const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Provider access forbidden'));
+    try {
+      const response = await get().expect(200);
+      expect(response.body.agents.find((x: { agentId: string }) => x.agentId === a).operations.billing).toEqual({ kind: 'subscription_included', basis: 'recorded_run', observedAt: at.getTime() });
+      expect(response.body.agents.find((x: { agentId: string }) => x.agentId === b).operations.billing.kind).toBe('subscription_overage');
+      for (const hidden of ['98765', secret, privateRun]) expect(JSON.stringify(response.body)).not.toContain(hidden);
+      expect(fetch).not.toHaveBeenCalled();
+      await ctx.db.insert(costEvents).values({ ...receipt, heartbeatRunId: run, issueId: task, billingType: 'subscription_overage' });
+      expect((await get().expect(200)).body.agents.find((x: { agentId: string }) => x.agentId === a).operations.billing.kind).toBe('mixed');
+    } finally { fetch.mockRestore(); }
+  });
+
+  it('operations carry visible queued and assigned tasks, idle reasons and unknown allowance without invented balances', async () => {
+    const c = await seedCompanyWithBoardAccess(ctx.db, 'Operations tasks');
+    const q = randomUUID(), a = randomUUID(), paused = randomUUID(), empty = randomUUID();
+    await ctx.db.insert(agents).values([{ id: q, companyId: c.companyId, name: 'Queued' }, { id: a, companyId: c.companyId, name: 'Assigned' },
+      { id: paused, companyId: c.companyId, name: 'Paused', status: 'paused' }, { id: empty, companyId: c.companyId, name: 'Empty' }]);
+    const qt = randomUUID(), at = randomUUID();
+    await ctx.db.insert(issues).values([{ id: qt, companyId: c.companyId, title: 'Visible queued task', assigneeAgentId: q }, { id: at, companyId: c.companyId, title: 'Visible assigned task', assigneeAgentId: a }]);
+    await ctx.db.insert(heartbeatRuns).values({ companyId: c.companyId, agentId: q, issueId: qt, scopeKind: 'issue', status: 'queued' });
+    const response = await request(routeApp(ctx.db, c.actor, orgChartRoutes)).get(`/api/companies/${c.companyId}/org-live`).expect(200);
+    const ops = (id: string) => response.body.agents.find((x: { agentId: string }) => x.agentId === id).operations;
+    expect(ops(q).currentTasks).toMatchObject([{ taskId: qt, status: 'queued' }]);
+    expect(ops(q).idleReason).toContain('queued');
+    expect(ops(a).currentTasks).toMatchObject([{ taskId: at, runId: null }]);
+    expect(ops(a).idleReason).toContain('assigned');
+    expect(ops(paused).idleReason).toMatch(/Paused|eligible/);
+    expect(ops(empty).idleReason).toContain('visible');
+    expect(ops(empty).billing).toEqual({ kind: 'unknown', basis: 'unavailable', observedAt: null });
+    expect(ops(empty).allowance).toMatchObject({ state: 'unknown', remainingLabel: null, remainingPercent: null, resetsAt: null, observedAt: null, shared: null });
+    expect(ops(empty).allowance.reason).toContain('passive');
+    const detail = await request(routeApp(ctx.db, c.actor, orgChartRoutes)).get(`/api/companies/${c.companyId}/org-live/${a}`).expect(200);
+    expect(detail.body.agent.operations.currentTasks).toEqual(ops(a).currentTasks);
+  });
+
+  it.each(['done', 'cancelled'])('operations omit %s historical assignments without removing their run history', async status => {
+    const c = await seedCompanyWithBoardAccess(ctx.db, 'Terminal operations');
+    const agentId = randomUUID(), taskId = randomUUID(), runId = randomUUID();
+    await ctx.db.insert(agents).values({ id: agentId, companyId: c.companyId, name: 'Historical worker' });
+    await ctx.db.insert(issues).values({ id: taskId, companyId: c.companyId, title: 'Historical terminal task', assigneeAgentId: agentId, status });
+    await ctx.db.insert(heartbeatRuns).values({ id: runId, companyId: c.companyId, agentId, issueId: taskId, scopeKind: 'issue', status: 'succeeded',
+      startedAt: new Date(Date.now() - 120_000), finishedAt: new Date(Date.now() - 60_000) });
+    const response = await request(routeApp(ctx.db, c.actor, orgChartRoutes)).get(`/api/companies/${c.companyId}/org-live/${agentId}`).expect(200);
+    expect(response.body.agent.operations.currentTasks).toEqual([]);
+    expect(response.body.agent.operations.idleReason).toContain('No visible');
+    expect(response.body.assignments).toContainEqual(expect.objectContaining({ taskId, runId, status: 'succeeded' }));
   });
 
 });

@@ -8268,11 +8268,24 @@ const orgAvailabilitySchema = z.object({
   sampleCount: z.number(), basis: z.string(),
 });
 const orgFirstPassSchema = z.object({ accepted: z.number(), reviewed: z.number(), rate: z.number() }).nullable();
+const orgOperationsSchema = z.object({
+  billing: z.object({
+    kind: z.enum(['metered_api', 'subscription_included', 'subscription_overage', 'credits', 'fixed', 'mixed', 'unknown']),
+    basis: z.enum(['recorded_run', 'unavailable']), observedAt: z.number().nullable(),
+  }),
+  allowance: z.object({
+    state: z.enum(['reported', 'stale', 'unknown', 'unsupported']), remainingLabel: z.string().nullable(),
+    remainingPercent: z.number().nullable(), resetsAt: z.number().nullable(), observedAt: z.number().nullable(),
+    reason: z.string().nullable(), shared: z.boolean().nullable(),
+  }),
+  idleReason: z.string().nullable(), currentTasks: z.array(orgAssignmentSchema),
+});
 const orgLiveAgentSchema = z.object({
   agentId: z.string(), status: z.enum(["available", "working", "blocked", "paused", "error", "unknown"]),
   capacity: z.number().nullable(), activeCount: z.number(), queuedCount: z.number(),
   activeTasks: z.array(orgAssignmentSchema), availability: orgAvailabilitySchema,
   quality: z.object({ firstPass: orgFirstPassSchema, reworkCount: z.number().nullable() }).optional(),
+  operations: orgOperationsSchema.optional(),
 });
 const orgReviewSchema = z.object({
   id: z.string(), taskId: z.string(), runId: z.string(), submitterAgentId: z.string(), reviewerId: z.string(),
@@ -8300,7 +8313,7 @@ const orgPeriodSchema = z.enum(["1", "7", "30"]).default("7");
 registry.registerPath({
   method: "get", path: "/api/companies/{companyId}/org-live", tags: ["agents"],
   summary: "Read live organization availability and review evidence",
-  description: "Reporting period defaults to 7 days. Requires company access and company_scope:read. Task privacy, project boundaries and run-read permissions apply. Responses use Cache-Control: no-store. Active time is observed execution, not a utilization percentage; coverage explains missing evidence and bounded history.",
+  description: "Reporting period defaults to 7 days. Requires company access and company_scope:read. Task privacy, project boundaries and run-read permissions apply. Responses use Cache-Control: no-store. Active time is observed execution, not a utilization percentage; coverage explains missing evidence and bounded history. Optional operations include board-readable recorded billing, visible current tasks and safe activity explanations. Provider allowance remains unknown without a passive observation; this read never refreshes provider quota. Operation observation/reset times are epoch milliseconds.",
   request: { params: z.object({ companyId: z.uuid() }), query: z.object({ days: orgPeriodSchema }) },
   responses: { 200: r.ok(z.object({ evaluatedAt: z.number(), agents: z.array(orgLiveAgentSchema), coverage: z.array(z.string()) })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
 });

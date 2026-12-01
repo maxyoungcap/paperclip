@@ -1,6 +1,3 @@
-import { models as claudeModels } from "@paperclipai/adapter-claude-local";
-import { models as codexModels } from "@paperclipai/adapter-codex-local";
-import { composerDefaultModel, readComposerRunSettings } from "@/components/task-chat/composer-run-settings";
 import { OrgChartControls, type OrgChartActions } from "@/components/OrgChartControls";
 import { StarToggle } from "@/components/StarToggle";
 import { useResourceMemberships, useResourceMembershipMutation } from "@/hooks/useResourceMemberships";
@@ -8,7 +5,7 @@ import { AgentAvatar } from "@/components/AgentAvatar";
 import { createPortal } from "react-dom";
 import { useOrgLive } from "./org-chart/use-org-live";
 import { OrgAgentDetails, TaskLink } from "./org-chart/OrgAgentDetails";
-import { availabilityLabel, orgStatusLabels } from "./org-chart/live-format";
+import { availabilityLabel, orgStatusLabels, operationLabels, configuredModelLabel } from "./org-chart/live-format";
 import { Badge } from "@/components/ui/badge";
 import { formatDateTime } from "../lib/utils";
 import { useEffect, useRef, useState, useMemo, useCallback, useId, useImperativeHandle, type Ref } from "react";
@@ -34,7 +31,6 @@ import { AGENT_ROLE_LABELS, type Agent } from "@paperclipai/shared";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 
-const modelLabels = new Map([...claudeModels, ...codexModels].map(model => [model.id, model.label]));
 const MIN_ZOOM = 0.05;
 const MAX_ZOOM = 2;
 const FIT_PADDING = 40;
@@ -213,7 +209,8 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
   const [geometry] = useState(() => {
     const css = getComputedStyle(document.documentElement);
     const value = (name: string) => parseFloat(css.getPropertyValue(`--org-${name}`)) || 0;
-    return { leaderWidth: value("leader-width"), leaderHeight: value("leader-height"), managerWidth: value("manager-width"), managerHeight: value("manager-height"), memberWidth: value("member-width"), memberHeight: value("member-height"), gap: value("gap"), levelGap: value("level-gap"), padding: value("padding"), sparsePadding: value("sparse-padding"), fitZoomMax: value("fit-zoom-max"), sparseFitZoomMax: value("sparse-fit-zoom-max"), taskHeight: value("task-height"), taskBandHeight: value("task-band-height"), taskLabelWidth: value("task-label-width"), taskLegendHeight: value("task-legend-height"), toolbarClearance: value("toolbar-clearance"), liveSummaryHeight: value("live-summary-height"), initialZoomMin: value("live-initial-zoom-min") };
+    const liveHeight = value("live-card-height");
+    return { leaderWidth: value("leader-width"), leaderHeight: liveHeight || value("leader-height"), managerWidth: value("manager-width"), managerHeight: liveHeight || value("manager-height"), memberWidth: value("member-width"), memberHeight: liveHeight || value("member-height"), gap: value("gap"), levelGap: value("level-gap"), padding: value("padding"), sparsePadding: value("sparse-padding"), fitZoomMax: value("fit-zoom-max"), sparseFitZoomMax: value("sparse-fit-zoom-max"), taskHeight: value("task-height"), taskBandHeight: value("task-band-height"), taskLabelWidth: value("task-label-width"), taskLegendHeight: value("task-legend-height"), toolbarClearance: value("toolbar-clearance"), liveSummaryHeight: value("live-summary-height"), initialZoomMin: value("live-initial-zoom-min") };
   });
   const containerRef = useRef<HTMLDivElement>(null);
   const taskMaskId = useId();
@@ -628,12 +625,12 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
             const agent = agentMap.get(node.id);
             const live = liveById.get(node.id);
             const adapterType = agent ? agentDisplayAdapterType(agent) : undefined;
-            const model = composerDefaultModel(agent);
-            const modelLabel = (modelLabels.get(model) ?? model.split("/").pop() ?? model).replace(/^(?:Claude|Codex)\s+/i, "");
-            const effort = agent ? readComposerRunSettings({ adapterConfig: agent.adapterConfig }, agent.adapterType).effort : null;
+            const modelLabel = configuredModelLabel(agent?.adapterConfig);
+            const operations = operationLabels(live?.operations, !liveEvidenceReady);
+            const currentTasks = live?.operations?.currentTasks ?? live?.activeTasks ?? [];
+            const visibleTasks = [...new Map(currentTasks.filter(task => task.taskId).map(task => [task.taskId, task])).values()];
             const statusLabel = live && liveEvidenceReady ? orgStatusLabels[live.status] : "Unknown";
             const availability = availabilityLabel(live?.availability, Date.now(), !liveEvidenceReady);
-            const task = live?.activeTasks[0];
             const starPending = membershipMutation.isPending && membershipMutation.variables?.resourceId === node.id;
             const openAgent = () => setSelectedAgentId(node.id);
             return (
@@ -653,7 +650,7 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
                 style={{ left: node.x, top: node.y, width: node.width, height: node.height }} onClick={openAgent}
                 onClickCapture={event => { if (!suppressNextCardClick.current) return; suppressNextCardClick.current = false; event.preventDefault(); event.stopPropagation(); }}>
                 <div className="flex min-w-0 items-center gap-2">
-                  <span title={[adapterType, modelLabel, effort].filter(Boolean).join(" · ")}><AgentAvatar agent={agent ?? { id: node.id, name: node.name }} size={32} /></span>
+                  <span title={[adapterType, modelLabel].filter(Boolean).join(" · ")}><AgentAvatar agent={agent ?? { id: node.id, name: node.name }} size={32} /></span>
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-sm font-semibold" title={node.name}>{node.name}</div>
                     <div className="truncate text-xs text-muted-foreground" title={agent?.title || roleLabel(node.role)}>{agent?.title || roleLabel(node.role)}</div>
@@ -665,15 +662,25 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
                     onToggle={starred => membershipMutation.mutate({ resourceType: "agent", resourceId: node.id, resourceName: node.name, starred })} />
                 </div>
                 <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="truncate text-muted-foreground" title="Recorded availability forecast, not remaining usage allowance">{availability}</span>
                   <Badge variant="outline" className="org-live-status" data-status={liveEvidenceReady ? live?.status : "unknown"}>{statusLabel}</Badge>
                   {live && live.activeCount > 1 && <span>{live.activeCount} active runs</span>}
                   {!!live?.queuedCount && <span>{live.queuedCount} queued</span>}
                 </div>
-                <div className="min-h-8 line-clamp-2 text-sm" title={task?.title}>{task ? <TaskLink item={task} /> : <span className="text-muted-foreground">No active task recorded</span>}</div>
-                <div className="truncate text-xs font-medium" title={live?.availability.reason ?? `${live?.availability.sampleCount ?? 0} samples · ${live?.availability.basis ?? "Loading runtime evidence"}`}>{availability}</div>
-                <div className="text-xs text-muted-foreground" title="Recorded outcomes in the selected period; missing review evidence is excluded.">
-                  <div>{live?.quality?.firstPass ? `First pass ${Math.round(live.quality.firstPass.rate * 100)}% (${live.quality.firstPass.accepted}/${live.quality.firstPass.reviewed})` : "First pass unknown"}</div>
-                  <div>{live?.quality?.reworkCount === null || live?.quality?.reworkCount === undefined ? "Returns unknown" : `${live.quality.reworkCount} recorded returns`}</div>
+                <div className="org-operation-line" title={`${adapterType ?? "Type not reported"} · Configured: ${modelLabel}`}>
+                  {adapterType ?? "Type not reported"} · Configured: {modelLabel}
+                </div>
+                <div className="org-operation-line" title={`Recorded billing: ${operations.billing}`}>Recorded billing: {operations.billing}</div>
+                <div className="org-operation-line" title={operations.allowanceNote ?? undefined}>Remaining allowance: {operations.remaining}{operations.shared && <span> · Shared account</span>}</div>
+                <div className="org-operation-line">Resets: {operations.resetsAt === null ? "Not reported" : <time dateTime={new Date(operations.resetsAt).toISOString()} title={new Date(operations.resetsAt).toISOString()}>{formatDateTime(new Date(operations.resetsAt), { includeTimeZone: true })}</time>}</div>
+                <div className="org-operation-line" title={operations.idleReason ?? availability}>
+                  {operations.idleReason ?? (liveEvidenceReady && live?.status === "available" ? "Idle reason not recorded" : availability)}
+                </div>
+                <div className="org-operation-tasks text-xs" aria-label={liveEvidenceReady ? "Current tasks" : "Last recorded tasks"}>
+                  {visibleTasks.length ? <>
+                    {visibleTasks.slice(0, 2).map(task => <div className="truncate" key={task.taskId} title={task.title}><TaskLink item={task} /></div>)}
+                    {visibleTasks.length > 2 && <button type="button" className="text-left underline underline-offset-2" onClick={event => { event.stopPropagation(); openAgent(); }}>View all {visibleTasks.length} tasks</button>}
+                  </> : <span className="text-muted-foreground">No visible current tasks recorded</span>}
                 </div>
 
               </Card>

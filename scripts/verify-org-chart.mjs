@@ -5,6 +5,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ORG_FIXTURE_DISPLAY_NAMES } from './org-fixture-display-names.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const base = process.env.PAPERCLIP_ORG_BASE_URL ?? 'http://127.0.0.1:3100';
 if (!['localhost', '127.0.0.1', '[::1]'].includes(new URL(base).hostname) || process.env.PAPERCLIP_ORG_FIXTURE !== 'true' || !process.env.DATABASE_URL) throw new Error('Explicit isolated loopback fixture instance required');
@@ -26,6 +27,7 @@ const closeAgent = async name => { await page.keyboard.press('Escape'); await pa
 try {
   await page.goto(`${base}/${fixture.prefix}/agents/all`, { waitUntil: 'domcontentloaded' });
   await expect(page.locator('[data-org-card]')).toHaveCount(12);
+  for (const [key, name] of Object.entries(ORG_FIXTURE_DISPLAY_NAMES)) await expect(card(key)).toContainText(name);
   await expect(card('Alex')).toContainText(/Free in \d+–\d+ min/);
   await expect(card('Casey')).toContainText('Available now');
   await expect(card('Jules')).toContainText('Security approval for the deployment');
@@ -62,7 +64,7 @@ try {
   const review = await recorded.json();
   await expect.poll(() => events.some(event => event.payload?.action === 'issue.org_review_recorded'), { timeout: 10_000 }).toBe(true);
   await expect(card('Casey')).toContainText('2 active runs');
-  await expect(dialog.getByRole('heading', { name: 'Alex', exact: true })).toBeVisible();
+  await expect(dialog.getByRole('heading', { name: ORG_FIXTURE_DISPLAY_NAMES.Alex, exact: true })).toBeVisible();
   expect(await page.getByTestId('org-chart-card-layer').getAttribute('style')).toBe(camera);
   const after = await fetchJson(`${api}/${fixture.agents.Alex}`);
   expect(after.metrics.firstPass.accepted).toBe(before.metrics.firstPass.accepted + 1);
@@ -76,7 +78,7 @@ try {
   await closeAgent('Alex');
   await openAgent('Casey');
   await expect(page.getByRole('dialog')).toContainText('2 active runs');
-  await expect(page.getByRole('dialog')).toContainText('Task handoff: Sam → Casey');
+  await expect(page.getByRole('dialog')).toContainText(`Task handoff: ${ORG_FIXTURE_DISPLAY_NAMES.Sam} → ${ORG_FIXTURE_DISPLAY_NAMES.Casey}`);
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await page.getByRole('dialog').evaluate(element => element.getBoundingClientRect().width)).toBe(390);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
@@ -85,7 +87,7 @@ try {
   await closeAgent('Casey');
   await page.getByRole('button', { name: 'List view', exact: true }).click();
   await expect(page.locator('[data-org-card]')).toHaveCount(0);
-  await expect(page.getByText('Casey', { exact: true }).first()).toBeVisible();
+  await expect(page.getByText(ORG_FIXTURE_DISPLAY_NAMES.Casey, { exact: true }).first()).toBeVisible();
   await page.setViewportSize({ width: 1528, height: 1000 });
   await page.getByRole('button', { name: 'Org chart view', exact: true }).click();
   await expect(page.locator('[data-org-card]')).toHaveCount(12);

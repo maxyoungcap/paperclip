@@ -4,14 +4,15 @@ import { fileURLToPath } from 'node:url';
 import { createAgentLifecycle, configureAgentLifecycle } from '../src/modules/agent-lifecycle/index.js';
 import { createAgentLifecycleEffects } from '../src/services/agent-lifecycle.js';
 import { randomUUID } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
-import { eq } from 'drizzle-orm';
-import { activityLog, companies, createDb, heartbeatRuns, issues, taskReviewDecisions, type Db } from '@paperclipai/db';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { and, eq } from 'drizzle-orm';
+import { activityLog, agents, companies, createDb, heartbeatRuns, issues, taskReviewDecisions, type Db } from '@paperclipai/db';
+import { ORG_FIXTURE_COMPANY_NAME, ORG_FIXTURE_DISPLAY_NAMES } from '../../scripts/org-fixture-display-names.mjs';
 
 /** Trusted synthetic data only: lifecycle owns all agent writes, while host/provider
  * preparation, durable agent files, wake notifications and execution scheduling
  * are deliberately absent. The synthetic driver records no provider verification. */
-export function createOrgFixtureLifecycle(db: Db) {
+export function createOrgFixtureLifecycle(db: Db, recordNameChanges = false) {
   const effects = {
     ...createAgentLifecycleEffects(),
     setupRequiresPreparation: async () => false,
@@ -23,7 +24,12 @@ export function createOrgFixtureLifecycle(db: Db) {
     initializeHire: async () => {},
     lockConfigurationInteractions: async (_db: Db, _id: string, _data: unknown, options: Parameters<ReturnType<typeof createAgentLifecycle>['updateConfiguration']>[2]) => options,
     prepareConfiguration: async (_db: Db, _current: unknown, data: Parameters<ReturnType<typeof createAgentLifecycle>['updateConfiguration']>[1]) => data,
-    completeConfiguration: async () => {},
+    completeConfiguration: async (...[tx, current, updated, patch]: Parameters<ReturnType<typeof createAgentLifecycleEffects>['completeConfiguration']>) => {
+      if (!recordNameChanges || !updated || patch.name === undefined || patch.name === current.name) return;
+      await tx.insert(activityLog).values({ companyId: current.companyId, actorType: 'user', actorId: 'local-fixture-operator',
+        action: 'agent.updated', entityType: 'agent', entityId: current.id,
+        details: { syntheticOrgFixture: true, changes: { name: { from: current.name, to: updated.name } } } });
+    },
   };
   const worker = configureAgentLifecycle(db, effects, {
     requiredPluginIds: async () => [],
@@ -34,26 +40,63 @@ export function createOrgFixtureLifecycle(db: Db) {
   return { commands: createAgentLifecycle(db, effects), settle: worker.process, close: worker.stop };
 }
 
+/** Explicit maintenance of the *existing* synthetic fixture, never an import or
+ * a general company rename. Validate the complete roster before its first write.
+ * Lifecycle commands receive the ROOT db; no scheduler/provider is installed. */
+async function renameExistingFixture(db: Db) {
+  const option = (name: string) => process.argv.find(value => value.startsWith(`--${name}=`))?.slice(name.length + 3);
+  const companyId = option('company-id');
+  if (!companyId || option('company-name') !== ORG_FIXTURE_COMPANY_NAME) throw new Error('Explicit fixture company-id and exact company-name required');
+  const fixture = JSON.parse(await readFile('../tmp/org-chart-fixture.json', 'utf8'));
+  const keys = Object.keys(ORG_FIXTURE_DISPLAY_NAMES);
+  if (fixture.companyId !== companyId || !fixture.agents || Array.isArray(fixture.agents)
+    || Object.keys(fixture.agents).length !== keys.length || keys.some(key => typeof fixture.agents[key] !== 'string')
+    || new Set(Object.values(fixture.agents)).size !== keys.length) throw new Error('Fixture manifest must identify all twelve unique original agents');
+  const [company] = await db.select().from(companies).where(and(eq(companies.id, companyId), eq(companies.name, ORG_FIXTURE_COMPANY_NAME)));
+  if (!company || company.issuePrefix !== fixture.prefix) throw new Error('Exact local fixture company identity not found');
+  const roster = await db.select().from(agents).where(eq(agents.companyId, company.id));
+  if (roster.length !== keys.length || keys.some(key => !roster.some(agent => agent.id === fixture.agents[key]))
+    || roster.some(agent => agent.metadata?.syntheticOrgFixture !== true)) throw new Error('All twelve stored agents must belong to this fixture and carry its synthetic marker');
+  const lifecycle = createOrgFixtureLifecycle(db, true);
+  let renamed = 0;
+  try {
+    for (const key of keys) {
+      const agent = roster.find(item => item.id === fixture.agents[key])!;
+      const name = ORG_FIXTURE_DISPLAY_NAMES[key as keyof typeof ORG_FIXTURE_DISPLAY_NAMES];
+      if (agent.name === name) continue;
+      await lifecycle.commands.updateConfiguration(agent.id, { name });
+      await lifecycle.settle(agent.id);
+      renamed++;
+    }
+  } finally { await lifecycle.close(); }
+  console.log(JSON.stringify({ companyId: company.id, renamed, agents: keys.length }));
+}
+
 async function main() {
 const url = process.env.DATABASE_URL;
 if (!url || process.env.PAPERCLIP_ORG_FIXTURE !== 'true') throw new Error('Set DATABASE_URL and PAPERCLIP_ORG_FIXTURE=true for an isolated local fixture database');
 if (!['localhost', '127.0.0.1', '[::1]'].includes(new URL(url).hostname)) throw new Error('Fixture writes require a loopback database');
-const db = createDb(url), now = Date.now(), minute = 60_000, day = 86_400_000;
-const name = 'Org Chart Lab (local fixtures)';
+const db = createDb(url);
+if (process.argv.includes('--rename-existing-fixture')) {
+  try { await renameExistingFixture(db); } finally { await db.$client.end(); }
+  return;
+}
+const now = Date.now(), minute = 60_000, day = 86_400_000;
+const name = ORG_FIXTURE_COMPANY_NAME;
 const [previous] = await db.select().from(companies).where(eq(companies.name, name));
 if (previous) {
   console.log(JSON.stringify({ companyId: previous.id, prefix: previous.issuePrefix, reused: true }));
   await db.$client.end(); process.exit(0);
 }
 const companyId = randomUUID(), prefix = `ORG${companyId.slice(0, 3).toUpperCase()}`;
-const ids = Object.fromEntries(['Maya', 'Alex', 'Devon', 'Sam', 'Casey', 'Rae', 'Jules', 'Quinn', 'Kai', 'Lee', 'Robin', 'Sky'].map(n => [n, randomUUID()]));
+const ids = Object.fromEntries(Object.keys(ORG_FIXTURE_DISPLAY_NAMES).map(n => [n, randomUUID()]));
 let issueNumber = 0;
 const taskIds: Record<string, string> = {}, runIds: Record<string, string> = {};
 await db.insert(companies).values({ id: companyId, name, issuePrefix: prefix, issueCounter: 1000, requireBoardApprovalForNewAgents: false });
 const lifecycle = createOrgFixtureLifecycle(db);
   for (const [name, id] of Object.entries(ids)) {
     const lead = ['Alex', 'Devon', 'Sam'].includes(name);
-    await lifecycle.commands.requestHire(companyId, { id, name, role: name === 'Maya' ? 'ceo' : lead ? 'manager' : 'engineer',
+    await lifecycle.commands.requestHire(companyId, { id, name: ORG_FIXTURE_DISPLAY_NAMES[name as keyof typeof ORG_FIXTURE_DISPLAY_NAMES], role: name === 'Maya' ? 'ceo' : lead ? 'manager' : 'engineer',
       title: name === 'Maya' ? 'Company coordinator' : name === 'Alex' ? 'Platform lead' : name === 'Devon' ? 'Operations lead' : name === 'Sam' ? 'Quality lead' : 'Product engineer',
       reportsTo: name === 'Maya' ? null : lead ? ids.Maya : ['Jules', 'Quinn', 'Kai'].includes(name) ? ids.Devon : ['Robin', 'Sky'].includes(name) ? ids.Sam : ids.Alex,
       adapterType: ['Casey', 'Sam'].includes(name) ? 'claude_local' : 'codex_local',

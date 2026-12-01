@@ -1231,4 +1231,4 @@ export * from "./agent-lifecycle.js";
 
 export * from "./task-workspace.js";
 export type { BoardBootstrap, BoardBootstrapSession } from "./board-bootstrap.js";
-export type { OrgAvailability, OrgWorkMetrics, OrgAssignment, OrgLiveAgent, OrgReview, OrgLiveChart, OrgAgentDetail } from './org-chart.js';
+export type { OrgAvailability, OrgWorkMetrics, OrgAssignment, OrgAgentOperations, OrgLiveAgent, OrgReview, OrgLiveChart, OrgAgentDetail } from './org-chart.js';
