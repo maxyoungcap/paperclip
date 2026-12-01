@@ -1,4 +1,5 @@
 /** Adds a recorded handoff and overlapping active work to the isolated fixture. */
+import { createOrgFixtureLifecycle } from './seed-org-chart.js';
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { and, eq } from 'drizzle-orm';
@@ -20,10 +21,13 @@ if (process.argv.includes('--refresh-only')) {
   if (fixture.runs['Casey-parallel']) await db.update(heartbeatRuns).set({ startedAt: new Date(now - 120_000) }).where(and(eq(heartbeatRuns.companyId, company.id), eq(heartbeatRuns.id, fixture.runs['Casey-parallel']), eq(heartbeatRuns.status, 'running')));
 } else if (!fixture.runs['Casey-parallel']) {
   const taskId = randomUUID(), runId = randomUUID(), now = new Date();
-  await db.transaction(async tx => {
-    const [agent] = await tx.select().from(agents).where(and(eq(agents.companyId, company.id), eq(agents.id, fixture.agents.Casey!)));
+  const lifecycle = createOrgFixtureLifecycle(db);
+  const [agent] = await db.select().from(agents).where(and(eq(agents.companyId, company.id), eq(agents.id, fixture.agents.Casey!)));
     if (!agent) throw new Error('Fixture reviser not found');
-    await tx.update(agents).set({ runtimeConfig: { ...agent.runtimeConfig, heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 3 } } }).where(eq(agents.id, agent.id));
+  await lifecycle.commands.updateConfiguration(agent.id, { runtimeConfig: { ...agent.runtimeConfig, heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 3 } } });
+  await lifecycle.settle(agent.id);
+  await lifecycle.close();
+  await db.transaction(async tx => {
     const number = company.issueCounter + 1;
     await tx.update(companies).set({ issueCounter: number }).where(eq(companies.id, company.id));
     await tx.insert(issues).values({ id: taskId, companyId: company.id, identifier: `${fixture.prefix}-${number}`, issueNumber: number,

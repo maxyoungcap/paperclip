@@ -22,6 +22,7 @@ const apiPrefixes: Record<string, string> = {
   "activity.ts": "/api",
   "adapters.ts": "/api",
   "agents.ts": "/api",
+  "org-chart.ts": "/api",
   "agent-project-access.ts": "/api",
   "agent-permission-grants.ts": "/api",
   "agent-interaction-permissions.ts": "/api",
@@ -363,6 +364,30 @@ function loadSpecRoutes() {
 }
 
 describe("openapi routes", () => {
+  it("documents org chart periods, scoped detail filters and auditable review outcomes", () => {
+    const paths = buildOpenApiSpec().paths;
+    const chart = paths["/api/companies/{companyId}/org-live"]?.get;
+    const detail = paths["/api/companies/{companyId}/org-live/{agentId}"]?.get;
+    const review = paths["/api/companies/{companyId}/org-live/reviews/{taskId}"]?.post;
+    expect(chart).toBeDefined();
+    expect(detail).toBeDefined();
+    expect(review).toBeDefined();
+    for (const operation of [chart, detail]) {
+      expect(operation.parameters.find((p: any) => p.name === "days").schema).toMatchObject({ enum: ["1", "7", "30"] });
+      expect(operation.description).toContain("defaults to 7 days");
+      expect(operation.parameters.find((p: any) => p.name === "days").required).toBe(false);
+      expect(operation.description).toContain("company_scope:read");
+      expect(operation.responses).toHaveProperty("403");
+    }
+    expect(detail.parameters.find((p: any) => p.name === "taskType").schema.maxLength).toBe(128);
+    expect(review.requestBody.content["application/json"].schema).toMatchObject({
+      additionalProperties: false, required: ["runId", "outcome"],
+      properties: { outcome: { enum: ["accepted", "changes_requested"] } },
+    });
+    expect(review.description).toContain("issue:mutate");
+    expect(review.description).toContain("does not change task state");
+    for (const status of ["200", "201", "400", "401", "403", "404", "409", "422"]) expect(review.responses).toHaveProperty(status);
+  });
   it("describes cached link results with the lookup shape and shared batch bound", () => {
     const paths = buildOpenApiSpec().paths;
     const batch = paths["/api/companies/{companyId}/link-previews/cached"].get;

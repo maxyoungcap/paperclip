@@ -2,6 +2,7 @@ import { createAgentSetupProgressSchema, setAgentSetupChecklistSchema, updateAge
 import { catalogTeamInstallSchema, catalogTeamPreviewSchema, updateWorkspacePreferenceSchema, issueDocumentBatchQuerySchema } from "@paperclipai/shared";
 import { MUSE_ASSET_VERSION, museStopBoundarySchema, museDetectorCleanupAttestationSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@paperclipai/shared";
 import { slackTestMessageSchema, slackTestMessageResultSchema, slackManagerAuthorizationSchema, slackSetupOptionsSchema, slackManagedProvisionSchema, slackManagedResultSchema, slackRegistrationSchema, slackSetupActionSchema, slackInstallAuthorizationSchema, slackRegistrationStateSchema, slackAppConfigurationSchema, slackAvatarStateSchema, slackAccountStateSchema } from "@paperclipai/shared";
+import { recordOrgReviewSchema } from "@paperclipai/shared";
 import { experimentalApiMetadata } from "./experimental-api-metadata.js";
 import { LINK_PREVIEW_BATCH_LIMIT, ATTENTION_SOURCE_KINDS } from "@paperclipai/shared";
 import { agentCaseHandoffSchema, caseWorkflowDocumentTextSchema, doneCaseHandoffSchema, createWorkflowSchema, updateWorkflowSchema, listWorkflowsSchema, readWorkflowQuerySchema } from "@paperclipai/shared";
@@ -8254,6 +8255,68 @@ registry.registerPath({
     409: r.conflict,
     422: r.unprocessable,
   },
+});
+
+const orgAssignmentSchema = z.object({
+  runId: z.string().nullable(), taskId: z.string().nullable(), identifier: z.string().nullable(),
+  title: z.string(), taskType: z.string().nullable(), status: z.string(),
+  startedAt: z.number().nullable(), finishedAt: z.number().nullable(), blocker: z.string().nullable(), canReview: z.boolean(),
+});
+const orgAvailabilitySchema = z.object({
+  kind: z.enum(["now", "range", "unknown", "blocked", "paused"]), reason: z.string().nullable(),
+  evaluatedAt: z.number(), earliestAt: z.number().nullable(), latestAt: z.number().nullable(),
+  sampleCount: z.number(), basis: z.string(),
+});
+const orgFirstPassSchema = z.object({ accepted: z.number(), reviewed: z.number(), rate: z.number() }).nullable();
+const orgLiveAgentSchema = z.object({
+  agentId: z.string(), status: z.enum(["available", "working", "blocked", "paused", "error", "unknown"]),
+  capacity: z.number().nullable(), activeCount: z.number(), queuedCount: z.number(),
+  activeTasks: z.array(orgAssignmentSchema), availability: orgAvailabilitySchema,
+  quality: z.object({ firstPass: orgFirstPassSchema, reworkCount: z.number().nullable() }).optional(),
+});
+const orgReviewSchema = z.object({
+  id: z.string(), taskId: z.string(), runId: z.string(), submitterAgentId: z.string(), reviewerId: z.string(),
+  outcome: z.enum(["accepted", "changes_requested"]), submittedAt: z.number(), decidedAt: z.number(),
+  source: z.enum(["recorded", "native"]), submitterName: z.string().optional(), reviewerName: z.string().optional(),
+});
+const orgDetailSchema = z.object({
+  agent: orgLiveAgentSchema, period: z.object({ start: z.number(), end: z.number() }),
+  metrics: z.object({
+    observedActiveMs: z.number(), eligibleMs: z.number().nullable(), utilization: z.number().nullable(),
+    firstPass: orgFirstPassSchema, reworkCount: z.number().nullable(), reworkMs: z.number().nullable(),
+    reworkCoverage: z.enum(["recorded", "incomplete", "unknown"]), technicalRetries: z.number(),
+    tasks: z.array(z.object({ taskId: z.string(), activeMs: z.number(), reworkMs: z.number(), runIds: z.array(z.string()), reviewIds: z.array(z.string()) })),
+  }),
+  assignments: z.array(orgAssignmentSchema), reviews: z.array(orgReviewSchema),
+  timeline: z.array(z.object({ id: z.string(), at: z.number(), label: z.string(), taskId: z.string().nullable(), runId: z.string().nullable(), runAgentId: z.string().nullable() })),
+  taskTypes: z.array(z.string()), coverage: z.array(z.string()),
+});
+const orgRecordedReviewSchema = z.object({
+  id: z.uuid(), companyId: z.uuid(), issueId: z.uuid(), runId: z.uuid(), submitterAgentId: z.uuid(),
+  reviewerType: z.string(), reviewerId: z.string(), outcome: z.enum(["accepted", "changes_requested"]),
+  submittedAt: z.string().datetime(), decidedAt: z.string().datetime(),
+});
+const orgPeriodSchema = z.enum(["1", "7", "30"]).default("7");
+registry.registerPath({
+  method: "get", path: "/api/companies/{companyId}/org-live", tags: ["agents"],
+  summary: "Read live organization availability and review evidence",
+  description: "Reporting period defaults to 7 days. Requires company access and company_scope:read. Task privacy, project boundaries and run-read permissions apply. Responses use Cache-Control: no-store. Active time is observed execution, not a utilization percentage; coverage explains missing evidence and bounded history.",
+  request: { params: z.object({ companyId: z.uuid() }), query: z.object({ days: orgPeriodSchema }) },
+  responses: { 200: r.ok(z.object({ evaluatedAt: z.number(), agents: z.array(orgLiveAgentSchema), coverage: z.array(z.string()) })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+registry.registerPath({
+  method: "get", path: "/api/companies/{companyId}/org-live/{agentId}", tags: ["agents"],
+  summary: "Read an agent's scoped activity, availability and review history",
+  description: "Reporting period defaults to 7 days. Requires company access and company_scope:read. Task privacy, project boundaries and run-read permissions apply. Unknown or inaccessible agents return 404. taskType filters metrics and review cohorts; the audit timeline remains unfiltered. Responses use Cache-Control: no-store; coverage explains missing evidence.",
+  request: { params: z.object({ companyId: z.uuid(), agentId: z.uuid() }), query: z.object({ days: orgPeriodSchema, taskType: z.string().max(128).optional() }) },
+  responses: { 200: r.ok(orgDetailSchema), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+registry.registerPath({
+  method: "post", path: "/api/companies/{companyId}/org-live/reviews/{taskId}", tags: ["agents"],
+  summary: "Record an auditable review decision for a successful task-linked run",
+  description: "Requires company access, task visibility and issue:mutate. Records review evidence and activity; does not change task state, assignment or execution. Only completed successful runs belonging to this task are eligible (422 otherwise). Identical repeats return 200; a new decision returns 201. A conflicting outcome or existing applicable native completion review returns 409. Missing or inaccessible task/run evidence returns 404.",
+  request: { params: z.object({ companyId: z.string(), taskId: z.uuid() }), body: jsonBody(recordOrgReviewSchema) },
+  responses: { 200: r.ok(orgRecordedReviewSchema), 201: r.ok(orgRecordedReviewSchema), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
 });
 
 // ─── Heartbeat runs ──────────────────────────────────────────────────────────

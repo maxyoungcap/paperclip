@@ -1,9 +1,40 @@
 /** Isolated, credential-free evidence fixtures. Never starts agent execution. */
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createAgentLifecycle, configureAgentLifecycle } from '../src/modules/agent-lifecycle/index.js';
+import { createAgentLifecycleEffects } from '../src/services/agent-lifecycle.js';
 import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { eq } from 'drizzle-orm';
-import { activityLog, agents, companies, createDb, heartbeatRuns, issues, taskReviewDecisions } from '@paperclipai/db';
+import { activityLog, companies, createDb, heartbeatRuns, issues, taskReviewDecisions, type Db } from '@paperclipai/db';
 
+/** Trusted synthetic data only: lifecycle owns all agent writes, while host/provider
+ * preparation, durable agent files, wake notifications and execution scheduling
+ * are deliberately absent. The synthetic driver records no provider verification. */
+export function createOrgFixtureLifecycle(db: Db) {
+  const effects = {
+    ...createAgentLifecycleEffects(),
+    setupRequiresPreparation: async () => false,
+    environmentRequiresNewPlugin: async () => false,
+    notifyWork: async () => {},
+    beforeStatusChange: async () => {},
+    beforeConnectionEligibilityRestore: async () => {},
+    prepareHire: async (_db: Db, _companyId: string, data: Parameters<ReturnType<typeof createAgentLifecycle>['requestHire']>[1]) => data,
+    initializeHire: async () => {},
+    lockConfigurationInteractions: async (_db: Db, _id: string, _data: unknown, options: Parameters<ReturnType<typeof createAgentLifecycle>['updateConfiguration']>[2]) => options,
+    prepareConfiguration: async (_db: Db, _current: unknown, data: Parameters<ReturnType<typeof createAgentLifecycle>['updateConfiguration']>[1]) => data,
+    completeConfiguration: async () => {},
+  };
+  const worker = configureAgentLifecycle(db, effects, {
+    requiredPluginIds: async () => [],
+    runHost: async () => 'complete',
+    runPlugin: async () => 'complete',
+    // No onReady callback: no heartbeat/dispatch scheduler exists in this script.
+  });
+  return { commands: createAgentLifecycle(db, effects), settle: worker.process, close: worker.stop };
+}
+
+async function main() {
 const url = process.env.DATABASE_URL;
 if (!url || process.env.PAPERCLIP_ORG_FIXTURE !== 'true') throw new Error('Set DATABASE_URL and PAPERCLIP_ORG_FIXTURE=true for an isolated local fixture database');
 if (!['localhost', '127.0.0.1', '[::1]'].includes(new URL(url).hostname)) throw new Error('Fixture writes require a loopback database');
@@ -18,20 +49,22 @@ const companyId = randomUUID(), prefix = `ORG${companyId.slice(0, 3).toUpperCase
 const ids = Object.fromEntries(['Maya', 'Alex', 'Devon', 'Sam', 'Casey', 'Rae', 'Jules', 'Quinn', 'Kai', 'Lee', 'Robin', 'Sky'].map(n => [n, randomUUID()]));
 let issueNumber = 0;
 const taskIds: Record<string, string> = {}, runIds: Record<string, string> = {};
-await db.transaction(async tx => {
-  await tx.insert(companies).values({ id: companyId, name, issuePrefix: prefix, issueCounter: 1000, requireBoardApprovalForNewAgents: false });
+await db.insert(companies).values({ id: companyId, name, issuePrefix: prefix, issueCounter: 1000, requireBoardApprovalForNewAgents: false });
+const lifecycle = createOrgFixtureLifecycle(db);
   for (const [name, id] of Object.entries(ids)) {
     const lead = ['Alex', 'Devon', 'Sam'].includes(name);
-    const working = ['Alex', 'Casey', 'Rae', 'Jules', 'Kai', 'Lee'].includes(name);
-    await tx.insert(agents).values({ id, companyId, name, role: name === 'Maya' ? 'ceo' : lead ? 'manager' : 'engineer',
+    await lifecycle.commands.requestHire(companyId, { id, name, role: name === 'Maya' ? 'ceo' : lead ? 'manager' : 'engineer',
       title: name === 'Maya' ? 'Company coordinator' : name === 'Alex' ? 'Platform lead' : name === 'Devon' ? 'Operations lead' : name === 'Sam' ? 'Quality lead' : 'Product engineer',
       reportsTo: name === 'Maya' ? null : lead ? ids.Maya : ['Jules', 'Quinn', 'Kai'].includes(name) ? ids.Devon : ['Robin', 'Sky'].includes(name) ? ids.Sam : ids.Alex,
       adapterType: ['Casey', 'Sam'].includes(name) ? 'claude_local' : 'codex_local',
       runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: name === 'Casey' ? 2 : 1 } },
-      status: name === 'Devon' ? 'paused' : working ? 'running' : 'idle', lifecycleState: 'ready',
+      status: name === 'Devon' ? 'paused' : 'idle',
+      metadata: { syntheticOrgFixture: true },
       pauseReason: name === 'Devon' ? 'Monthly budget limit' : null, pausedAt: name === 'Devon' ? new Date(now - 60 * minute) : null,
     });
+    await lifecycle.settle(id);
   }
+await db.transaction(async tx => {
   async function task(key: string, title: string, agent: string, status = 'todo', type = 'build') {
     const id = randomUUID(); taskIds[key] = id; issueNumber++;
     await tx.insert(issues).values({ id, companyId, title, identifier: `${prefix}-${issueNumber}`, issueNumber,
@@ -82,8 +115,12 @@ await db.transaction(async tx => {
     agentId: ids.Maya!, createdAt: new Date(now - 2 * day + 95 * minute), details: { changes: { assigneeAgentId: { from: ids.Alex, to: ids.Casey } } } });
   void retry;
 });
+await lifecycle.close();
 const result = { companyId, prefix, agents: ids, tasks: taskIds, runs: runIds };
 await mkdir('../tmp', { recursive: true });
 await writeFile('../tmp/org-chart-fixture.json', JSON.stringify(result, null, 2));
 console.log(JSON.stringify(result));
 await db.$client.end();
+}
+
+if (resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) await main();
