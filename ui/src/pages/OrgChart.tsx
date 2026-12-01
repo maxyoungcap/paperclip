@@ -659,7 +659,9 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
                     <div className="truncate text-xs text-muted-foreground" title={agent?.title || roleLabel(node.role)}>{agent?.title || roleLabel(node.role)}</div>
                   </div>
                   <StarToggle size="button" starred={starredAgents.has(node.id)} resourceName={node.name} pending={starPending}
-                    error={membershipMutation.isError && membershipMutation.variables?.resourceId === node.id}
+                    error={
+                        membershipMutation.isError && membershipMutation.variables?.resourceId === node.id // query-error-ok: mutation feedback; cached cards remain visible
+                      }
                     onToggle={starred => membershipMutation.mutate({ resourceType: "agent", resourceId: node.id, resourceName: node.name, starred })} />
                 </div>
                 <div className="flex flex-wrap items-center gap-2 text-xs">

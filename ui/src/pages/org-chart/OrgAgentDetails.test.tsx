@@ -7,6 +7,7 @@ import type { Agent, OrgAgentDetail } from '@paperclipai/shared';
 import { ConnectivityProvider, createConnectivityStore, type ConnectivityStore } from '../../lib/connectivity';
 import { OrgAgentDetails } from './OrgAgentDetails';
 import { orgLiveKey } from './use-org-live';
+import { orgChartApi } from '../../api/org-chart';
 
 // Preserve the real query, connectivity and detail rendering. Only the external
 // request and app-shell link boundary are replaced.
@@ -68,6 +69,38 @@ describe('org detail evidence and run navigation', () => {
     await render();
     expect(availability().textContent).toContain('Availability unknown');
     expect(availability().textContent).not.toContain('Available now');
+    expect(document.body.textContent).toContain('Historical evidence retained');
+  });
+
+  it('shows a quiet reconnecting status when the first read fails offline without cached details', async () => {
+    client.getQueryCache().find({ queryKey: key })!.setState({ data: undefined, status: 'error', error: new TypeError('Failed to fetch'), fetchStatus: 'paused' });
+    await act(async () => store.setBrowserOnline(false));
+    await render();
+    expect(document.querySelector('[role="status"]')?.getAttribute('aria-label')).toContain('Reconnecting');
+    expect(document.querySelector('[role="alert"]')).toBeNull();
+    expect(document.body.textContent).not.toContain('Failed to fetch');
+  });
+
+  it('retains cached history without a raw red error while an outage pauses refresh', async () => {
+    client.getQueryCache().find({ queryKey: key })!.setState({ status: 'error', error: new TypeError('Failed to fetch'), fetchStatus: 'idle' });
+    await render();
+    expect(document.body.textContent).toContain('Historical evidence retained');
+    expect(availability().textContent).toContain('Availability unknown');
+    expect(document.querySelector('[role="alert"]')).toBeNull();
+    expect(document.body.textContent).not.toContain('Failed to fetch');
+  });
+
+  it('describes failed review recording without displaying a raw server code', async () => {
+    const data = detail();
+    data.assignments = [{ taskId: 'review-task', runId: 'review-run', identifier: 'ORG-1', title: 'Review this result', taskType: 'build', status: 'succeeded', startedAt: 0, finishedAt: 100, blocker: null, canReview: true }];
+    client.setQueryData(key, data);
+    vi.mocked(orgChartApi.review).mockRejectedValueOnce(Object.assign(new Error('FORBIDDEN'), { status: 403 }));
+    await render();
+    const history = [...document.querySelectorAll('details')].find(item => item.querySelector('summary')?.textContent?.startsWith('Completed runs'))!;
+    await act(async () => { (history.querySelector('button') as HTMLButtonElement).click(); await vi.waitFor(() => expect(client.getMutationCache().getAll().at(-1)?.state.status).toBe('error'));  });
+    expect(document.querySelector('[role="alert"]')).not.toBeNull();
+    expect(document.querySelector('[role="alert"]')!.textContent).not.toContain('FORBIDDEN');
+    expect(document.querySelector('[role="alert"]')!.textContent).toContain('permission');
     expect(document.body.textContent).toContain('Historical evidence retained');
   });
 

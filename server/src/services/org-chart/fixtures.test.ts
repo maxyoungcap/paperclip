@@ -1,3 +1,4 @@
+// test-budget:allow-standalone-db: Real fixture CLI subprocesses need a disposable DATABASE_URL and isolated cwd/PAPERCLIP_HOME; the route harness exposes only Db, not a connection URL.
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { mkdtemp, mkdir, readFile, rm } from 'node:fs/promises';

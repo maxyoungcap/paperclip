@@ -9,7 +9,8 @@ import { Button } from '../../components/ui/button';
 import { Badge } from '../../components/ui/badge';
 import { availabilityLabel, orgStatusLabels } from './live-format';
 import { orgLiveKey } from './use-org-live';
-import { useQueryView } from '../../components/QueryView';
+import { QueryErrorState, QueryPlaceholder, useQueryView } from '../../components/QueryView';
+import { describeError } from '../../api/errors';
 
 const timestamp = (at: number) => formatDateTime(new Date(at), { includeSeconds: true, includeTimeZone: true });
 export function TaskLink({ item }: { item: Pick<OrgAssignment, 'taskId' | 'identifier' | 'title'> }) {
@@ -63,11 +64,8 @@ export function OrgAgentDetails({ companyId, agent, days, onClose }: { companyId
         <Link className="text-sm underline underline-offset-2" to={agentUrl(agent)}>Open full agent overview</Link>
       </SheetHeader>
       <div className="flex flex-col gap-6 px-4 pb-6">
-        {query.isPending && <p role="status">Loading agent activity…</p>}
-        {query.error && <div role="alert" className="flex flex-col gap-2 text-sm text-destructive">
-          <p>Could not refresh agent activity. {query.error.message}</p>
-          <Button size="sm" variant="outline" onClick={view.retry}>Retry activity</Button>
-        </div>}
+        {(view.kind === 'loading' || view.kind === 'reconnecting') && <QueryPlaceholder size="inline" label={view.kind === 'reconnecting' ? 'Reconnecting agent activity' : 'Loading agent activity'} />}
+        {view.kind === 'error' && <QueryErrorState size="inline" error={view.error} action="refresh agent activity" onRetry={view.retry} />}
         {data && <>
           <section className="flex flex-col gap-2" aria-label="Current availability">
             <div className="flex flex-wrap gap-2"><Badge variant="outline">{liveEvidenceReady ? orgStatusLabels[data.agent.status] : 'Unknown'}</Badge><span className="text-sm font-medium">{availabilityLabel(data.agent.availability, Date.now(), !liveEvidenceReady)}</span></div>
@@ -123,7 +121,7 @@ export function OrgAgentDetails({ companyId, agent, days, onClose }: { companyId
           <details>
             <summary className="cursor-pointer text-sm font-semibold">Completed runs and review recording ({history.length})</summary>
             <p className="py-2 text-xs text-muted-foreground">Record a decision against the submitted run. This saves evidence without changing the task or starting work.</p>
-            {review.error && <p role="alert" className="text-sm text-destructive">Could not record review: {review.error.message}</p>}
+            {review.error && <p role="alert" className="text-sm text-destructive">Could not record review: {describeError(review.error).body}</p>}
             {review.isSuccess && <p role="status" className="text-sm">Review recorded.</p>}
             <ul className="divide-y divide-border">{history.slice(0, historyLimit).map(assignment)}</ul>
           </details>
