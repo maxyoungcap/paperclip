@@ -1,0 +1,98 @@
+// @vitest-environment jsdom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Agent, OrgAgentDetail } from '@paperclipai/shared';
+import { ConnectivityProvider, createConnectivityStore, type ConnectivityStore } from '../../lib/connectivity';
+import { OrgAgentDetails } from './OrgAgentDetails';
+import { orgLiveKey } from './use-org-live';
+
+// Preserve the real query, connectivity and detail rendering. Only the external
+// request and app-shell link boundary are replaced.
+vi.mock('../../api/org-chart', () => ({ orgChartApi: { agent: vi.fn(), review: vi.fn() } }));
+vi.mock('../../lib/router', () => ({ Link: ({ to, children, ...props }: { to: string; children: React.ReactNode }) => <a href={to} {...props}>{children}</a> }));
+
+const key = [...orgLiveKey('company-1'), 'agent', 'agent-b', 7, ''];
+const agent = { id: 'agent-b', companyId: 'company-1', name: 'Agent B', role: 'engineer', title: 'Engineer', urlKey: 'agent-b' } as Agent;
+function detail(): OrgAgentDetail {
+  // A's docs review remains in the all-type timeline even though the selected
+  // historical type excludes it from reviews. These owners are independent.
+  const timeline = [
+    { id: 'review-a', at: 1_000, label: 'Accepted · submitted by Agent A', taskId: 'docs-task', runId: 'run-a', runAgentId: 'agent-a' },
+    { id: 'unknown-owner', at: 900, label: 'Legacy review with unknown owner', taskId: 'legacy-task', runId: 'legacy-run', runAgentId: null },
+  ];
+  return {
+    agent: { agentId: 'agent-b', status: 'available', capacity: 1, activeCount: 0, queuedCount: 0, activeTasks: [], availability: { kind: 'now', reason: null, evaluatedAt: 2_000, earliestAt: null, latestAt: null, sampleCount: 0, basis: 'Recorded runner capacity' } },
+    period: { start: 0, end: 2_000 },
+    metrics: { observedActiveMs: 3_000, eligibleMs: null, utilization: null, firstPass: null, reworkCount: null, reworkMs: null, reworkCoverage: 'unknown', technicalRetries: 0, tasks: [] },
+    assignments: [], reviews: [{ id: 'review-a', taskId: 'docs-task', runId: 'run-a', submitterAgentId: 'agent-a', reviewerId: 'board', outcome: 'accepted', submittedAt: 500, decidedAt: 1_000, source: 'recorded' }], timeline, taskTypes: ['build', 'docs'], coverage: ['Historical evidence retained'],
+  };
+}
+
+describe('org detail evidence and run navigation', () => {
+  let client: QueryClient;
+  let store: ConnectivityStore;
+  let root: Root;
+  let container: HTMLDivElement;
+  beforeEach(() => {
+    client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    client.setQueryData(key, detail());
+    store = createConnectivityStore({ browserOnline: true, probe: async () => ({ reachable: true }) });
+    container = document.createElement('div'); document.body.append(container); root = createRoot(container);
+    vi.stubGlobal('CSS', { escape: (value: string) => value });
+  });
+  afterEach(() => { act(() => root.unmount()); container.remove(); store.dispose(); client.clear(); vi.unstubAllGlobals(); });
+  async function render() {
+    await act(async () => root.render(<QueryClientProvider client={client}><ConnectivityProvider store={store}><OrgAgentDetails companyId="company-1" agent={agent} days={7} onClose={() => {}} /></ConnectivityProvider></QueryClientProvider>));
+  }
+  const availability = () => document.querySelector('[aria-label="Current availability"]')!;
+
+  it('keeps cached history but withholds current availability when connectivity goes offline before a query error', async () => {
+    await render();
+    expect(availability().textContent).toContain('Available now');
+    await act(async () => store.setBrowserOnline(false));
+    expect(client.getQueryState(key)?.error).toBeNull();
+    expect(availability().textContent).not.toContain('Available now');
+    expect(availability().textContent).toContain('Availability unknown');
+    expect(document.body.textContent).toContain('Historical evidence retained');
+    await act(async () => store.setBrowserOnline(true));
+    expect(availability().textContent).toContain('Available now');
+  });
+
+  it.each(['paused', 'retrying'] as const)('withholds cached availability during a %s read without requiring a terminal error', async state => {
+    const query = client.getQueryCache().find({ queryKey: key })!;
+    query.setState(state === 'paused'
+      ? { fetchStatus: 'paused', error: null }
+      : { fetchStatus: 'fetching', fetchFailureReason: new TypeError('Failed to fetch'), error: null });
+    await render();
+    expect(availability().textContent).toContain('Availability unknown');
+    expect(availability().textContent).not.toContain('Available now');
+    expect(document.body.textContent).toContain('Historical evidence retained');
+  });
+
+  it('keeps a healthy background refresh available while retaining cached history', async () => {
+    client.getQueryCache().find({ queryKey: key })!.setState({ fetchStatus: 'fetching', error: null, fetchFailureReason: null });
+    await render();
+    expect(availability().textContent).toContain('Available now');
+    expect(document.body.textContent).toContain('Historical evidence retained');
+  });
+
+  it('links an excluded review to its recorded submitting agent rather than the selected agent', async () => {
+    client.setQueryData([...key.slice(0, -1), 'build'], { ...detail(), reviews: [] });
+    await render();
+    const filter = document.querySelector('select')!;
+    await act(async () => { filter.value = 'build'; filter.dispatchEvent(new Event('change', { bubbles: true })); });
+    const review = document.querySelector('[aria-label="Agent activity timeline"] li')!;
+    expect(review.textContent).toContain('submitted by Agent A');
+    expect(review.querySelector('a[href="/agents/agent-a/runs/run-a"]')).not.toBeNull();
+    expect(review.querySelector('a[href="/agents/agent-b/runs/run-a"]')).toBeNull();
+  });
+
+  it('does not invent the selected agent as owner of an unattributed legacy run', async () => {
+    await render();
+    const legacy = document.querySelectorAll('[aria-label="Agent activity timeline"] li')[1]!;
+    expect(legacy.textContent).toContain('Legacy review with unknown owner');
+    expect(legacy.querySelector('a[href*="/runs/"]')).toBeNull();
+  });
+});

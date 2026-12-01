@@ -228,3 +228,22 @@ necessary before merging.
   `scripts/verify-org-chart.mjs`: isolated reproducible fixtures and browser checks.
 - `doc/plans/2026-12-01-live-agent-org-chart.md`, this handoff, and the generated
   `tests/runner-e2e/source-sdk-public-inputs.json` registry refresh.
+
+## Post-handoff integration review
+
+The local `codex/org-chart-integration-review` branch preserves both handoff
+commits and merges upstream `ce2e6ccc0044dee7c3e8b38b7f8e2dc10ec3a42e`.
+The original fixture checkout and running demo remain on the handoff revision.
+
+Review found and corrected three gaps. Known offline, paused-query, and transient
+retry states now make live availability unknown while retaining cached history
+and the camera. Timeline run links use the recorded run owner even when a task
+type filter excludes that owner's review from the selected metric breakdown.
+Manual fallback review recording refuses attempts with an applicable pending or
+resolved native completion review. If native evidence arrives later, read metrics
+use the native outcome for that attempt without changing its manual audit record.
+
+Focused regressions reproduce the failures before the corrections. The original
+69-test handoff result above applies to the original revision. Qualification of
+the integrated revision is separate; required CI and native runner/provider
+acceptance remain necessary before merging or treating the feature as deployed.

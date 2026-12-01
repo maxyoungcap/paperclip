@@ -9,6 +9,7 @@ import { Button } from '../../components/ui/button';
 import { Badge } from '../../components/ui/badge';
 import { availabilityLabel, orgStatusLabels } from './live-format';
 import { orgLiveKey } from './use-org-live';
+import { useQueryView } from '../../components/QueryView';
 
 const timestamp = (at: number) => formatDateTime(new Date(at), { includeSeconds: true, includeTimeZone: true });
 export function TaskLink({ item }: { item: Pick<OrgAssignment, 'taskId' | 'identifier' | 'title'> }) {
@@ -24,6 +25,8 @@ export function OrgAgentDetails({ companyId, agent, days, onClose }: { companyId
     queryFn: () => orgChartApi.agent(companyId, agent.id, days, taskType), staleTime: 5000, placeholderData: keepPreviousData,
     refetchInterval: current => current.state.data?.agent.activeCount ? 30_000 : false,
   });
+  const view = useQueryView(query);
+  const liveEvidenceReady = view.kind === 'ready';
   const review = useMutation({
     mutationFn: (input: { taskId: string; runId: string; outcome: 'accepted' | 'changes_requested' }) => orgChartApi.review(companyId, input.taskId, input.runId, input.outcome),
     onSuccess: () => { void client.invalidateQueries({ queryKey: orgLiveKey(companyId) }); },
@@ -63,12 +66,13 @@ export function OrgAgentDetails({ companyId, agent, days, onClose }: { companyId
         {query.isPending && <p role="status">Loading agent activity…</p>}
         {query.error && <div role="alert" className="flex flex-col gap-2 text-sm text-destructive">
           <p>Could not refresh agent activity. {query.error.message}</p>
-          <Button size="sm" variant="outline" onClick={() => { void query.refetch(); }}>Retry activity</Button>
+          <Button size="sm" variant="outline" onClick={view.retry}>Retry activity</Button>
         </div>}
         {data && <>
           <section className="flex flex-col gap-2" aria-label="Current availability">
-            <div className="flex flex-wrap gap-2"><Badge variant="outline">{orgStatusLabels[data.agent.status]}</Badge><span className="text-sm font-medium">{availabilityLabel(data.agent.availability, Date.now(), !!query.error)}</span></div>
-            <p className="text-sm text-muted-foreground">{data.agent.activeCount} active {data.agent.activeCount === 1 ? 'run' : 'runs'} · {data.agent.queuedCount} queued · {data.agent.capacity ?? 'Unknown'} runner {data.agent.capacity === 1 ? 'slot' : 'slots'}</p>
+            <div className="flex flex-wrap gap-2"><Badge variant="outline">{liveEvidenceReady ? orgStatusLabels[data.agent.status] : 'Unknown'}</Badge><span className="text-sm font-medium">{availabilityLabel(data.agent.availability, Date.now(), !liveEvidenceReady)}</span></div>
+            {!liveEvidenceReady && <p role="status" className="text-xs text-muted-foreground">Live evidence cannot currently be refreshed. Availability is unknown; the recorded details below are retained.</p>}
+            <p className="text-sm text-muted-foreground">{!liveEvidenceReady && 'Last recorded: '}{data.agent.activeCount} active {data.agent.activeCount === 1 ? 'run' : 'runs'} · {data.agent.queuedCount} queued · {data.agent.capacity ?? 'Unknown'} runner {data.agent.capacity === 1 ? 'slot' : 'slots'}</p>
             {data.agent.availability.reason && <p className="text-sm">{data.agent.availability.reason}</p>}
             <p className="text-xs text-muted-foreground">{data.agent.availability.basis}</p>
             <p className="text-xs font-mono text-muted-foreground">Evaluated {timestamp(data.agent.availability.evaluatedAt)}{(data.agent.availability.kind === 'range' || data.agent.availability.reason === 'Insufficient history') && ` · ${data.agent.availability.sampleCount} surviving samples`}</p>
@@ -128,7 +132,7 @@ export function OrgAgentDetails({ companyId, agent, days, onClose }: { companyId
             <ol className="divide-y divide-border">{data.timeline.slice(0, historyLimit).map(item => <li key={item.id} className="flex flex-col gap-2 py-3 text-sm">
               <time className="font-mono text-xs text-muted-foreground" dateTime={new Date(item.at).toISOString()}>{timestamp(item.at)}</time>
               <p>{item.label}</p>
-              <div className="flex flex-wrap gap-3 text-xs">{item.taskId && <TaskLink item={taskById.get(item.taskId) ?? { taskId: item.taskId, identifier: null, title: 'Related task' }} />}{item.runId && runLink(item.runId, data.reviews.find(review => review.runId === item.runId)?.submitterAgentId ?? agent.id)}</div>
+              <div className="flex flex-wrap gap-3 text-xs">{item.taskId && <TaskLink item={taskById.get(item.taskId) ?? { taskId: item.taskId, identifier: null, title: 'Related task' }} />}{item.runId && (item.runAgentId ? runLink(item.runId, item.runAgentId) : <span className="text-muted-foreground">Run owner unknown</span>)}</div>
             </li>)}</ol>
             {!data.timeline.length && <p className="text-sm text-muted-foreground">No recorded activity in this period.</p>}
           </section>

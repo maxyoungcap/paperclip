@@ -49,6 +49,18 @@ describe('recorded reviews and revision execution', () => {
     run('technical-retry', 'b', 'revision', 55, 65, { retryOfRunId: 'revision-work', status: 'failed' }),
     run('attempt-three', 'b', 'revision', 60, 80),
   ];
+  it('uses the native decision for one attempt without deleting manual audit or changing other attempts', () => {
+    const manual = { ...review('manual-accepted', 'same-attempt', 'one', 'a', 'accepted', 10, 12), source: 'recorded' as const };
+    const native = { ...review('native-return', 'same-attempt', 'one', 'a', 'changes_requested', 10, 15), source: 'native' as const };
+    const laterAccepted = { ...review('later-accepted', 'same-attempt', 'two', 'a', 'accepted', 20, 25), source: 'recorded' as const };
+    for (const evidence of [[manual, native, laterAccepted], [native, manual, laterAccepted]]) {
+      const result = calculateMetrics('a', [], evidence, period);
+      expect(result.firstPass).toEqual({ accepted: 0, reviewed: 1, rate: 0 });
+      expect(result.reworkCount).toBe(1);
+      expect(result.tasks[0]?.reviewIds).toEqual(['native-return', 'later-accepted']);
+      expect(evidence).toHaveLength(3);
+    }
+  });
   it('counts first decisions by assignment and attributes them to the submitting agent', () => {
     expect(calculateMetrics('a', runs, reviews, period).firstPass).toEqual({ accepted: 1, reviewed: 2, rate: 0.5 });
     expect(calculateMetrics('b', runs, reviews, period).firstPass).toBeNull();

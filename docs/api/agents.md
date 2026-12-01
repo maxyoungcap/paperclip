@@ -289,7 +289,9 @@ status, runner capacity, active task summaries, advisory availability, and recor
 first-pass/return aggregates. The detail read adds assignments, review decisions,
 execution contributions, activity, task-type choices, and evidence coverage notes.
 `taskType` filters the detailed metrics and assignment evidence; all recorded type
-choices remain available. Timestamps in these read models are epoch milliseconds.
+choices remain available. Timeline entries carry `runAgentId` for run links,
+including reviews submitted by another agent. Entries without a recorded run
+owner do not provide a run link. Timestamps are epoch milliseconds.
 
 Reads require company telemetry and agent read access and preserve existing task,
 project and run privacy. Restricted task/run identifiers and titles are omitted.
@@ -309,13 +311,16 @@ Content-Type: application/json
 permissions are required. The successful, finished run must belong to the task
 and company. Submitter, reviewer and timestamps are assigned by the server;
 callers cannot supply them. The response is 201 for a new record or 200 for an
-identical replay. A conflicting outcome or an already reviewed native attempt
-returns 409. Invalid run/task association or an unfinished run returns 422.
+identical replay. A conflicting outcome or an attempt with a pending or resolved
+native completion review returns 409. Invalid run/task association or an
+unfinished run returns 422.
 
 A task lock, unique attempt constraint and transactional audit entry make repeated
 requests idempotent. Recording a review saves evidence without changing task
 status, assignee, or execution. Attributable native completion reviews are reused
-without a duplicate explicit record; other older outcomes lacking a submitted
+without a duplicate explicit record. If native evidence arrives after a manual
+fallback, the native outcome is authoritative for that attempt in read metrics;
+the manual audit record is retained. Other older outcomes lacking a submitted
 attempt association remain unknown. Source/history limits and incomplete revision
 cycles are reported in `coverage` and `metrics.reworkCoverage`; incomplete totals
 are withheld. See `doc/live-agent-org-chart.md` for estimator and metric definitions.

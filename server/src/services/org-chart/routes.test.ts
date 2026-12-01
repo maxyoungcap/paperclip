@@ -176,6 +176,68 @@ describeEmbeddedPostgres('live org chart API and review evidence', () => {
 
   });
 
+  it('reserves a pending native review for its original workflow without recording a manual outcome', async () => {
+    const companyId = company.companyId, issueId = randomUUID(), nativeRunId = randomUUID();
+    const workerId = randomUUID();
+    await ctx.db.insert(agents).values({ id: workerId, companyId, name: 'Pending review submitter' });
+    const contractId = randomUUID(), resultId = randomUUID(), assessmentId = randomUUID(), decisionId = randomUUID(), interactionId = randomUUID();
+    const submittedAt = new Date(Date.now() - 60_000);
+    await ctx.db.insert(issues).values({ id: issueId, companyId, title: 'Pending native review', status: 'in_review', assigneeAgentId: workerId });
+    await ctx.db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1, schemaVersion: '1', policyVersion: 'fixture', risk: 'low', completionAuthority: 'human', incompleteCriteriaPolicy: 'review', contractJson: {}, canonicalSha256: 'c'.repeat(64), createdByActorType: 'user', createdByActorId: company.userId });
+    await ctx.db.insert(heartbeatRuns).values({ id: nativeRunId, companyId, agentId: workerId, issueId, nativeIssueId: issueId, scopeKind: 'issue', runtimeMode: 'native', completionContractId: contractId, status: 'succeeded', startedAt: new Date(Date.now() - 120_000), finishedAt: submittedAt });
+    await ctx.db.insert(nativeRunResults).values({ id: resultId, companyId, issueId, runId: nativeRunId, completionContractId: contractId, serverFingerprint: 'fixture', schemaStatus: 'accepted', resultJson: {}, canonicalSha256: 'd'.repeat(64) });
+    await ctx.db.insert(workAssessments).values({ id: assessmentId, companyId, issueId, runId: nativeRunId, contractId, resultId, triggerKind: 'completion', triggerActorCompanyId: companyId, priorIssueStatus: 'in_progress', priorStatusVersion: 0, policyVersion: 'fixture', assessmentJson: {}, inputDigest: 'fixture' });
+    await ctx.db.insert(statusDecisions).values({ id: decisionId, companyId, issueId, runId: nativeRunId, assessmentId, decisionVersion: 1, policyVersion: 'fixture', fromStatus: 'in_progress', toStatus: 'in_review', reasonCode: 'external_verification_required', decisionJson: {}, decisionDigest: 'fixture', applicationState: 'applied', appliedAt: submittedAt });
+    await ctx.db.insert(issueThreadInteractions).values({ id: interactionId, companyId, issueId, kind: 'request_confirmation', status: 'pending', sourceRunId: nativeRunId, createdByAgentId: workerId, createdAt: submittedAt,
+      payload: { version: 1, prompt: 'Review completion', target: { type: 'custom', key: 'native_completion_review', revisionId: decisionId, label: 'Completion decision' } } });
+    const response = await request(app()).post(`/api/companies/${companyId}/org-live/reviews/${issueId}`).send({ runId: nativeRunId, outcome: 'accepted' });
+    expect(response.status).toBe(409);
+    expect(await ctx.db.select().from(taskReviewDecisions).where(eq(taskReviewDecisions.runId, nativeRunId))).toHaveLength(0);
+    const [unchanged] = await ctx.db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interactionId));
+    expect(unchanged?.status).toBe('pending');
+    const detail = await request(app()).get(`/api/companies/${companyId}/org-live/${workerId}`).expect(200);
+    expect(detail.body.assignments.find((a: { runId: string }) => a.runId === nativeRunId).canReview).toBe(false);
+    expect(detail.body.reviews.some((r: { runId: string }) => r.runId === nativeRunId)).toBe(false);
+    // Read the persisted native rejection without manufacturing a manual decision.
+    await ctx.db.update(issueThreadInteractions).set({ status: 'rejected', resolvedByUserId: company.userId, resolvedAt: new Date() }).where(eq(issueThreadInteractions.id, interactionId));
+    const decided = await request(app()).get(`/api/companies/${companyId}/org-live/${workerId}`).expect(200);
+    expect(decided.body.reviews.find((r: { runId: string }) => r.runId === nativeRunId)).toMatchObject({ outcome: 'changes_requested', source: 'native' });
+    // An unrelated confirmation must not prevent the manual fallback on a different attempt.
+    const ordinaryRun = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values({ id: ordinaryRun, companyId, agentId: workerId, issueId, nativeIssueId: issueId, runtimeMode: 'native', completionContractId: contractId, scopeKind: 'issue', status: 'succeeded', finishedAt: submittedAt });
+    await ctx.db.insert(issueThreadInteractions).values({ companyId, issueId, kind: 'request_confirmation', status: 'pending', sourceRunId: ordinaryRun,
+      payload: { version: 1, prompt: 'Approve plan', target: { type: 'custom', key: 'plan', label: 'Plan' } } });
+    await request(app()).post(`/api/companies/${companyId}/org-live/reviews/${issueId}`).send({ runId: ordinaryRun, outcome: 'accepted' }).expect(201);
+    // A native decision materialized later must win in read aggregation, while the manual audit stays immutable.
+    const lateResult = randomUUID(), lateAssessment = randomUUID(), lateDecision = randomUUID();
+    await ctx.db.insert(nativeRunResults).values({ id: lateResult, companyId, issueId, runId: ordinaryRun, completionContractId: contractId, serverFingerprint: 'fixture', schemaStatus: 'accepted', resultJson: {}, canonicalSha256: 'e'.repeat(64) });
+    await ctx.db.insert(workAssessments).values({ id: lateAssessment, companyId, issueId, runId: ordinaryRun, contractId, resultId: lateResult, triggerKind: 'completion', triggerActorCompanyId: companyId, priorIssueStatus: 'in_progress', priorStatusVersion: 0, policyVersion: 'fixture', assessmentJson: {}, inputDigest: 'late fixture' });
+    await ctx.db.insert(statusDecisions).values({ id: lateDecision, companyId, issueId, runId: ordinaryRun, assessmentId: lateAssessment, decisionVersion: 2, policyVersion: 'fixture', fromStatus: 'in_progress', toStatus: 'in_review', reasonCode: 'external_verification_required', decisionJson: {}, decisionDigest: 'late fixture', applicationState: 'applied', appliedAt: new Date() });
+    await ctx.db.insert(issueThreadInteractions).values({ companyId, issueId, kind: 'request_confirmation', status: 'rejected', sourceRunId: ordinaryRun, createdByAgentId: workerId, createdAt: submittedAt, resolvedAt: new Date(), resolvedByUserId: company.userId,
+      payload: { version: 1, prompt: 'Review completion', target: { type: 'custom', key: 'native_completion_review', revisionId: lateDecision, label: 'Completion decision' } } });
+    const lateDetail = await request(app()).get(`/api/companies/${companyId}/org-live/${workerId}`).expect(200);
+    expect(lateDetail.body.reviews.find((r: { runId: string }) => r.runId === ordinaryRun)).toMatchObject({ outcome: 'changes_requested', source: 'native' });
+    expect(lateDetail.body.metrics.reworkCount).toBe(2);
+    expect(await ctx.db.select().from(taskReviewDecisions).where(eq(taskReviewDecisions.runId, ordinaryRun))).toMatchObject([{ outcome: 'accepted' }]);
+  });
+
+  it('identifies the actual run owner on a filtered timeline including another agent review', async () => {
+    const companyId = company.companyId, issueId = randomUUID(), ownRun = randomUUID(), otherRun = randomUUID();
+    const workerId = randomUUID();
+    await ctx.db.insert(agents).values({ id: workerId, companyId, name: 'Timeline owner' });
+    const startedAt = new Date(Date.now() - 120_000), finishedAt = new Date(Date.now() - 60_000);
+    await ctx.db.insert(issues).values({ id: issueId, companyId, title: 'Cross-agent timeline', assigneeAgentId: workerId, kvLabels: { type: 'timeline-fixture' } });
+    await ctx.db.insert(heartbeatRuns).values([{ id: ownRun, companyId, agentId: workerId, issueId, scopeKind: 'issue', status: 'succeeded', startedAt, finishedAt },
+      { id: otherRun, companyId, agentId: reviserId, issueId, scopeKind: 'issue', status: 'succeeded', startedAt, finishedAt }]);
+    await request(app()).post(`/api/companies/${companyId}/org-live/reviews/${issueId}`).send({ runId: otherRun, outcome: 'changes_requested' }).expect(201);
+    const assignmentId = randomUUID();
+    await ctx.db.insert(activityLog).values({ id: assignmentId, companyId, actorType: 'user', actorId: company.userId, action: 'issue.created', entityType: 'issue', entityId: issueId, details: { assigneeAgentId: workerId } });
+    const detail = await request(app()).get(`/api/companies/${companyId}/org-live/${workerId}?taskType=timeline-fixture`).expect(200);
+    expect(detail.body.timeline.find((e: { id: string }) => e.id === `${ownRun}:start`)).toMatchObject({ runId: ownRun, runAgentId: workerId });
+    expect(detail.body.timeline.find((e: { runId: string }) => e.runId === otherRun)).toMatchObject({ runId: otherRun, runAgentId: reviserId });
+    expect(detail.body.timeline.find((e: { id: string }) => e.id === assignmentId)).toMatchObject({ runId: null, runAgentId: null });
+  });
+
   it('does not advertise a free slot when an enforced daily admission cap prevents starts', async () => {
     const agentId = randomUUID();
     await ctx.db.insert(agents).values({ id: agentId, companyId: company.companyId, name: 'Daily capped', runtimeConfig: { heartbeat: { maxConcurrentRuns: 2, maxDailyRuns: 0 } } });

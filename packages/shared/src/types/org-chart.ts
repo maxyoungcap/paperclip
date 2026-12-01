@@ -70,7 +70,7 @@ export interface OrgAgentDetail {
   metrics: OrgWorkMetrics;
   assignments: OrgAssignment[];
   reviews: OrgReview[];
-  timeline: Array<{ id: string; at: number; label: string; taskId: string | null; runId: string | null }>;
+  timeline: Array<{ id: string; at: number; label: string; taskId: string | null; runId: string | null; runAgentId: string | null }>;
   taskTypes: string[];
   coverage: string[];
 }

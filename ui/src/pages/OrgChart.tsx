@@ -141,6 +141,8 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
   const [days, setDays] = useState(7);
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const liveQuery = useOrgLive(selectedCompanyId, days);
+  const liveView = useQueryView(liveQuery);
+  const liveEvidenceReady = liveView.kind === "ready";
   const liveById = useMemo(() => new Map(liveQuery.data?.agents.map(agent => [agent.agentId, agent]) ?? []), [liveQuery.data]);
   useEffect(() => { setSelectedAgentId(null); }, [selectedCompanyId]);
   const simulateTasks = import.meta.env.DEV && new URLSearchParams(location.search).get("orgTasks") === "demo";
@@ -574,9 +576,9 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
         <div ref={summaryRef} className="org-live-summary absolute inset-x-0 flex flex-wrap items-center justify-between gap-2 bg-background px-6 py-3" style={{ top: toolbarHeight }}
           onMouseDown={event => event.stopPropagation()} onTouchStart={event => event.stopPropagation()} onWheel={event => event.stopPropagation()}>
           <div className="flex flex-wrap gap-3 text-sm" role="status" aria-label="Agent status summary">
-            <span title="Includes working agents with a free parallel slot">Available <strong>{liveQuery.error ? "?" : liveQuery.data?.agents.filter(agent => agent.availability.kind === "now").length ?? "…"}</strong></span>
-            <span>Working <strong>{liveQuery.data?.agents.filter(agent => agent.status === "working").length ?? "…"}</strong></span>
-            <span>Blocked <strong>{liveQuery.data?.agents.filter(agent => agent.status === "blocked").length ?? "…"}</strong></span>
+            <span title="Includes working agents with a free parallel slot">Available <strong>{!liveEvidenceReady && (liveQuery.data || liveQuery.error) ? "?" : liveQuery.data?.agents.filter(agent => agent.availability.kind === "now").length ?? "…"}</strong></span>
+            <span>Working <strong>{!liveEvidenceReady && liveQuery.data ? "?" : liveQuery.data?.agents.filter(agent => agent.status === "working").length ?? "…"}</strong></span>
+            <span>Blocked <strong>{!liveEvidenceReady && liveQuery.data ? "?" : liveQuery.data?.agents.filter(agent => agent.status === "blocked").length ?? "…"}</strong></span>
             <span className="text-muted-foreground">{liveQuery.data?.agents.length ?? agents?.length ?? 0} agents</span>
           </div>
           <label className="flex items-center gap-2 text-xs text-muted-foreground">Review period
@@ -585,7 +587,8 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
             </select>
           </label>
           <div className="w-full text-xs text-muted-foreground">
-            {liveQuery.error ? <span role="alert">Live evidence could not be refreshed. Availability is unknown. <button className="underline" onClick={() => { void liveQuery.refetch(); }}>Retry live data</button></span>
+            {liveQuery.error ? <span role="alert">Live evidence could not be refreshed. Availability is unknown. <button className="underline" onClick={liveView.retry}>Retry live data</button></span>
+              : liveQuery.data && !liveEvidenceReady ? <span role="status">Live updates are paused. Availability is unknown; recorded chart details are retained. <button className="underline" onClick={liveView.retry}>Retry live data</button></span>
               : liveQuery.data ? `Updated ${formatDateTime(new Date(liveQuery.data.evaluatedAt), { includeSeconds: true, includeTimeZone: true })} · Availability is advisory · Pan/zoom to inspect; Fit shows the whole team` : "Loading runtime evidence…"}
           </div>
         </div>
@@ -628,8 +631,8 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
             const model = composerDefaultModel(agent);
             const modelLabel = (modelLabels.get(model) ?? model.split("/").pop() ?? model).replace(/^(?:Claude|Codex)\s+/i, "");
             const effort = agent ? readComposerRunSettings({ adapterConfig: agent.adapterConfig }, agent.adapterType).effort : null;
-            const statusLabel = live && !liveQuery.error ? orgStatusLabels[live.status] : "Unknown";
-            const availability = availabilityLabel(live?.availability, Date.now(), !!liveQuery.error);
+            const statusLabel = live && liveEvidenceReady ? orgStatusLabels[live.status] : "Unknown";
+            const availability = availabilityLabel(live?.availability, Date.now(), !liveEvidenceReady);
             const task = live?.activeTasks[0];
             const starPending = membershipMutation.isPending && membershipMutation.variables?.resourceId === node.id;
             const openAgent = () => setSelectedAgentId(node.id);
@@ -660,7 +663,7 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
                     onToggle={starred => membershipMutation.mutate({ resourceType: "agent", resourceId: node.id, resourceName: node.name, starred })} />
                 </div>
                 <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <Badge variant="outline" className="org-live-status" data-status={liveQuery.error ? "unknown" : live?.status}>{statusLabel}</Badge>
+                  <Badge variant="outline" className="org-live-status" data-status={liveEvidenceReady ? live?.status : "unknown"}>{statusLabel}</Badge>
                   {live && live.activeCount > 1 && <span>{live.activeCount} active runs</span>}
                   {!!live?.queuedCount && <span>{live.queuedCount} queued</span>}
                 </div>

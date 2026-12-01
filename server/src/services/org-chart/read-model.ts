@@ -11,7 +11,7 @@ import { readTaskDrain } from '../task-admission.js';
 import { notFound } from '../../errors.js';
 import { calculateMetrics, distinctReviews, type RunEvidence } from './metrics.js';
 import { forecastAvailability } from './availability.js';
-import { nativeReviews } from './reviews.js';
+import { nativeReviews, nativeReviewRunIds } from './reviews.js';
 
 const MAX_RUNS = 5000;
 const MAX_TASKS = 5000;
@@ -198,7 +198,8 @@ export async function readOrgChart(db: Db, actor: AuthorizationActor, companyId:
       projectId: task.projectId, parentIssueId: task.parentId, assigneeAgentId: task.assigneeAgentId, assigneeUserId: task.assigneeUserId, status: task.status } });
     return [id, decision.allowed] as const;
   }));
-  const canWrite = new Map(writeDecisions), reviewedRuns = new Set(reviews.map(r => r.runId));
+  const nativeAttempts = await nativeReviewRunIds(db, companyId, assignments.flatMap(item => item.runId ? [item.runId] : []));
+  const canWrite = new Map(writeDecisions), reviewedRuns = new Set([...reviews.map(r => r.runId), ...nativeAttempts]);
   for (const item of assignments) item.canReview = !!item.taskId && !!item.runId && item.status === 'succeeded' && !reviewedRuns.has(item.runId) && canWrite.get(item.taskId) === true;
   const audit = relevantIds.size ? await db.select({ id: activityLog.id, at: activityLog.createdAt, taskId: activityLog.entityId, action: activityLog.action, details: activityLog.details })
     .from(activityLog).where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityType, 'issue'), inArray(activityLog.entityId, [...relevantIds]), gte(activityLog.createdAt, new Date(period.start))))
@@ -206,22 +207,22 @@ export async function readOrgChart(db: Db, actor: AuthorizationActor, companyId:
   const timeline: OrgAgentDetail['timeline'] = [];
   for (const run of ownRuns) if (normalized.has(run.id)) {
     const taskId = normalized.get(run.id)!.taskId;
-    if (run.startedAt && run.startedAt.getTime() >= period.start) timeline.push({ id: `${run.id}:start`, at: run.startedAt.getTime(), label: 'Run started', taskId, runId: run.id });
-    if (run.finishedAt && run.finishedAt.getTime() >= period.start) timeline.push({ id: `${run.id}:finish`, at: run.finishedAt.getTime(), label: `Run ${run.status}${run.retryOfRunId ? ' (technical retry)' : ''}`, taskId, runId: run.id });
+    if (run.startedAt && run.startedAt.getTime() >= period.start) timeline.push({ id: `${run.id}:start`, at: run.startedAt.getTime(), label: 'Run started', taskId, runId: run.id, runAgentId: run.agentId });
+    if (run.finishedAt && run.finishedAt.getTime() >= period.start) timeline.push({ id: `${run.id}:finish`, at: run.finishedAt.getTime(), label: `Run ${run.status}${run.retryOfRunId ? ' (technical retry)' : ''}`, taskId, runId: run.id, runAgentId: run.agentId });
   }
-  for (const review of unique) if (review.decidedAt >= period.start) timeline.push({ id: review.id, at: review.decidedAt, label: `${review.outcome === 'accepted' ? 'Accepted' : 'Changes requested'} · submitted by ${agentById.get(review.submitterAgentId)?.name ?? 'agent'} · reviewer ${reviewById.get(review.id)?.reviewerName ?? reviewById.get(review.id)?.reviewerId ?? 'recorded'}`, taskId: review.taskId, runId: review.runId });
+  for (const review of unique) if (review.decidedAt >= period.start) timeline.push({ id: review.id, at: review.decidedAt, label: `${review.outcome === 'accepted' ? 'Accepted' : 'Changes requested'} · submitted by ${agentById.get(review.submitterAgentId)?.name ?? 'agent'} · reviewer ${reviewById.get(review.id)?.reviewerName ?? reviewById.get(review.id)?.reviewerId ?? 'recorded'}`, taskId: review.taskId, runId: review.runId, runAgentId: review.submitterAgentId });
   for (const row of audit) {
     if (!taskById.has(row.taskId)) continue;
     if (row.action === 'issue.created' && typeof row.details?.assigneeAgentId === 'string') {
       const name = agentById.get(row.details.assigneeAgentId)?.name;
-      if (name) timeline.push({ id: row.id, at: row.at.getTime(), taskId: row.taskId, runId: null, label: `Task assigned to ${name}` });
+      if (name) timeline.push({ id: row.id, at: row.at.getTime(), taskId: row.taskId, runId: null, runAgentId: null, label: `Task assigned to ${name}` });
     }
     const changes = row.details?.changes as Record<string, { from?: unknown; to?: unknown }> | undefined;
     const transfer = changes?.assigneeAgentId;
     if (!transfer || transfer.from === transfer.to) continue;
     const from = typeof transfer.from === 'string' ? agentById.get(transfer.from)?.name : null;
     const to = typeof transfer.to === 'string' ? agentById.get(transfer.to)?.name : null;
-    timeline.push({ id: row.id, at: row.at.getTime(), taskId: row.taskId, runId: null,
+    timeline.push({ id: row.id, at: row.at.getTime(), taskId: row.taskId, runId: null, runAgentId: null,
       label: from && to ? `Task handoff: ${from} → ${to}` : to ? `Task assigned to ${to}` : 'Task assignment changed' });
   }
   if (audit.length >= 200) coverage.push('Activity timeline shows the latest 200 assignment records; run and review evidence remains separately available.');

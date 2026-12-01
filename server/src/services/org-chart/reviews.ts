@@ -30,6 +30,21 @@ export async function nativeReviews(db: Db, companyId: string, taskIds: string[]
   }] : []);
 }
 
+/** Attempts owned by an applicable native review, including decisions still pending. */
+export async function nativeReviewRunIds(db: Db, companyId: string, runIds: string[]): Promise<string[]> {
+  if (!runIds.length) return [];
+  const rows = await db.selectDistinct({ runId: heartbeatRuns.id }).from(issueThreadInteractions)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, issueThreadInteractions.sourceRunId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueThreadInteractions.issueId)))
+    .innerJoin(statusDecisions, and(eq(statusDecisions.companyId, companyId), eq(statusDecisions.issueId, issueThreadInteractions.issueId),
+      eq(statusDecisions.runId, heartbeatRuns.id), eq(statusDecisions.applicationState, 'applied'),
+      sql`${statusDecisions.id}::text = ${issueThreadInteractions.payload}->'target'->>'revisionId'`))
+    .where(and(eq(issueThreadInteractions.companyId, companyId), inArray(heartbeatRuns.id, runIds),
+      eq(issueThreadInteractions.kind, 'request_confirmation'), inArray(issueThreadInteractions.status, ['pending', 'accepted', 'rejected']),
+      sql`${issueThreadInteractions.payload}->'target'->>'type' = 'custom'`,
+      sql`${issueThreadInteractions.payload}->'target'->>'key' = 'native_completion_review'`));
+  return rows.map(row => row.runId);
+}
+
 export async function recordReview(
   db: Db, companyId: string, issueId: string,
   input: { runId: string; outcome: 'accepted' | 'changes_requested' },
@@ -55,8 +70,8 @@ export async function recordReview(
       if (existing.outcome !== input.outcome) throw conflict('This attempt already has a different recorded review outcome');
       return { review: existing, created: false };
     }
-    const native = await nativeReviews(tx as unknown as Db, companyId, [], and(eq(issues.id, issueId), eq(heartbeatRuns.id, input.runId)));
-    if (native.some(review => review.runId === input.runId)) throw conflict('This attempt already has a native completion review; inspect it on the task');
+    const native = await nativeReviewRunIds(tx as unknown as Db, companyId, [input.runId]);
+    if (native.length) throw conflict('This attempt already has a native completion review; inspect it on the task');
     const [review] = await tx.insert(taskReviewDecisions).values({
       companyId, issueId, runId: run.id, submitterAgentId: run.agentId,
       reviewerType: actor.actorType, reviewerId: actor.actorId, outcome: input.outcome,

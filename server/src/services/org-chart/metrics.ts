@@ -8,6 +8,7 @@ export interface RunEvidence {
 }
 export interface ReviewEvidence {
   id: string; taskId: string; runId: string; submitterAgentId: string;
+  source?: 'recorded' | 'native';
   outcome: 'accepted' | 'changes_requested'; submittedAt: number; decidedAt: number;
 }
 
@@ -37,12 +38,17 @@ export function mergeObservedIntervals(intervals: Interval[], period: Interval, 
 }
 const duration = (intervals: Interval[]) => intervals.reduce((total, i) => total + i.end - i.start, 0);
 
-/** One immutable decision per submitted run; duplicated receipts never add work. */
+/** One canonical read outcome per submitted run; stored audit sources remain unchanged. */
 export function distinctReviews(reviews: ReviewEvidence[]): ReviewEvidence[] {
-  const attempts = new Set<string>();
-  return [...reviews].filter(r => Number.isFinite(r.submittedAt) && Number.isFinite(r.decidedAt) && r.decidedAt >= r.submittedAt)
-    .sort((a, b) => a.decidedAt - b.decidedAt || a.id.localeCompare(b.id))
-    .filter(r => { const key = JSON.stringify([r.taskId, r.runId]); if (attempts.has(key)) return false; attempts.add(key); return true; });
+  const chronological = (a: ReviewEvidence, b: ReviewEvidence) => a.decidedAt - b.decidedAt || a.id.localeCompare(b.id);
+  const attempts = new Map<string, ReviewEvidence>();
+  for (const review of [...reviews].filter(r => Number.isFinite(r.submittedAt) && Number.isFinite(r.decidedAt) && r.decidedAt >= r.submittedAt).sort(chronological)) {
+    const key = JSON.stringify([review.taskId, review.runId]), previous = attempts.get(key);
+    // Native workflow evidence is authoritative for this attempt even if a
+    // manual fallback was recorded first. Neither stored source is rewritten.
+    if (!previous || review.source === 'native' && previous.source !== 'native') attempts.set(key, review);
+  }
+  return [...attempts.values()].sort(chronological);
 }
 
 export function calculateMetrics(
