@@ -465,7 +465,7 @@
     "packages/shared/src/types/issue.ts": "1a01870cfda97510486c20425fabe7ac553460ac",
     "packages/shared/src/types/live.ts": "b90e55e4de8600c6fc17d7fa8d89079d4ae655ec",
     "packages/shared/src/types/native-finalization.ts": "c026a73003ae232fea4f7624d561493b383df358",
-    "packages/shared/src/types/org-chart.ts": "a98b2ff9a602fdb0345e6a555df90de39342d59d",
+    "packages/shared/src/types/org-chart.ts": "59b049a02469fedcec666823faf2f32a13946655",
     "packages/shared/src/types/plugin.ts": "99567f30af5165880d67519c1d9e71855600d4f9",
     "packages/shared/src/types/project.ts": "50b9d9c51cb38d5862e287c1a47726716603f21c",
     "packages/shared/src/types/quota.ts": "a0686a9afb3111a4de093f66200dc0c9152e883e",
