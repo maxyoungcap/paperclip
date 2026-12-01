@@ -196,8 +196,14 @@ found admission, native-history, review-limit, and type-choice regressions were 
 `pnpm verify` initially stopped because the source SDK input registry needed its
 required generated refresh for the new shared contracts. The registry is refreshed
 from the committed source with `node tests/runner-e2e/source-sdk-public-inputs.mjs
-$(git rev-parse HEAD) --write`; final verification status is recorded below after
-that refresh. Required CI remains necessary before merging.
+$(git rev-parse HEAD) --write`. The refresh recorded 603 inputs at source commit
+`62fac25c559b7b84832cda08fbc283541a3d7e97`; lock and runtime pins were unchanged.
+After the refresh, `pnpm verify` exited **2 (broader verification required)** because
+`DESIGN.md` is a global CI input. Per repository policy, the full suite was not
+automatically run. Required CI coverage includes release registry typechecks,
+general tests, Docker context integrity, sandbox providers, runner checks, build,
+serialized server, browser shards, and runner E2E support. Required CI remains
+necessary before merging.
 
 ## Changed files
 
