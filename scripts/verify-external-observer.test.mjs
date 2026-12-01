@@ -103,3 +103,51 @@ test('OV1 state pattern matches the actual card aria-label and rejects a differe
   assert.equal(cardStatePattern('working').test(working), true);
   assert.equal(cardStatePattern('working').test(unknown), false);
 });
+
+const approvedRoot = '/Users/molotchko/.codex/worktrees/paperclip-observer-acceptance';
+const approvedFiles = [
+  `${approvedRoot}/node_modules/.pnpm/vite@8.2.2_@types+node@24.13.3_esbuild@0.28.2_jiti@2.7.0_tsx@4.23.15_yaml@2.9.1/node_modules/vite/dist/client/env.mjs`,
+  `${approvedRoot}/node_modules/.pnpm/@mdxeditor+editor@4.2.3_@codemirror+language@6.12.4_@lezer+highlight@1.2.3_@types+react-dom@1_lj23lqi6qwipqlhe6v6wndetk4/node_modules/@mdxeditor/editor/dist/style.css`,
+];
+const assetEnv = () => ({ ...env(), PAPERCLIP_OBSERVER_APPROVED_ASSETS: JSON.stringify({ worktreeRoot: approvedRoot, paths: approvedFiles }) });
+const assetURL = path => `${base}/@fs${path}`;
+test('actual Vite boot assets and observed favicon endpoints are admitted only as pinned local reads', () => {
+  const c = acceptanceConfig(assetEnv(), manifest());
+  for (const path of ['/@react-refresh', '/favicon.svg', '/favicon-32x32.png', '/favicon-16x16.png', ...approvedFiles.map(p => `/@fs${p}`)]) {
+    assert.equal(permittedRead('GET', `${base}${path}`, c), true, path);
+    assert.equal(permittedRead('HEAD', `${base}${path}`, c), true, path);
+    assert.equal(permittedRead('POST', `${base}${path}`, c), false, path);
+  }
+  assert.equal(permittedRead('GET', assetURL(approvedFiles[0]), acceptanceConfig(env(), manifest())), false, 'no implicit asset enrollment');
+});
+test('asset approval refuses arbitrary roots, package files, encodings and traversal without changing manifest shape', () => {
+  const valid = { worktreeRoot: approvedRoot, paths: approvedFiles };
+  for (const approval of [
+    { ...valid, worktreeRoot: '/' }, { ...valid, worktreeRoot: `${approvedRoot}/..` },
+    { ...valid, paths: [approvedFiles[0], approvedFiles[0]] },
+    { ...valid, paths: [approvedFiles[0].replace(approvedRoot, `${approvedRoot}-other`), approvedFiles[1]] },
+    { ...valid, paths: [`${approvedRoot}/.env`, approvedFiles[1]] },
+    { ...valid, paths: [approvedFiles[0].replace('/dist/client/env.mjs', '/dist/client/private.mjs'), approvedFiles[1]] },
+    { ...valid, paths: [approvedFiles[0].replace('/node_modules/.pnpm/', '/node_modules/.pnpm/../.pnpm/'), approvedFiles[1]] },
+    { ...valid, paths: [approvedFiles[0].replace('env.mjs', '%65nv.mjs'), approvedFiles[1]] },
+    { ...valid, extra: true },
+  ]) assert.throws(() => acceptanceConfig({ ...env(), PAPERCLIP_OBSERVER_APPROVED_ASSETS: JSON.stringify(approval) }, manifest()), /INVALID_ASSET_APPROVAL/);
+  const m = manifest(); m.approvedAssetPaths = approvedFiles;
+  assert.throws(() => acceptanceConfig(assetEnv(), m), /INVALID_MANIFEST/);
+});
+test('request guard denies encoded/dot traversal, lookalikes, arbitrary @fs and foreign-origin assets', () => {
+  const c = acceptanceConfig(assetEnv(), manifest());
+  for (const url of [
+    assetURL(`${approvedFiles[0]}.map`), assetURL(approvedFiles[0].replace(approvedRoot, `${approvedRoot}-other`)),
+    assetURL(`${approvedRoot}/.env`), assetURL(approvedFiles[0].replace('env.mjs', '%65nv.mjs')),
+    assetURL(approvedFiles[0]).replace('/dist/client/', '/dist/client/../client/'),
+    assetURL(approvedFiles[0]).replace('/dist/client/', '/dist/client/%2e%2e/client/'),
+    assetURL(approvedFiles[0]).replace('/dist/client/', '/dist/client/%252e%252e/client/'),
+    assetURL(approvedFiles[0]).replace('/node_modules/', '%2fnode_modules/'),
+    `${assetURL(approvedFiles[0])}?path=/api/secrets`, `${assetURL(approvedFiles[0])}#extra`,
+    assetURL(approvedFiles[0]).replace(base, 'http://127.0.0.1:3121'),
+    assetURL(approvedFiles[0]).replace(base, 'https://example.com:3120'),
+    `${base}/@react-refresh/extra`, `${base}/@react-refresh?path=/api/secrets`, `${base}/favicon.svg?path=/api/secrets`, `${base}/favicon.svg/extra`, `${base}/@fs-extra${approvedFiles[0]}`,
+    `${base}/src/../api/secrets`,
+  ]) assert.equal(permittedRead('GET', url, c), false, url);
+});

@@ -23,6 +23,27 @@ function target(value) {
     || u.username || u.password || u.search || u.hash || u.pathname !== '/' || ![u.origin, `${u.origin}/`].includes(value)) fail('UNSAFE_TARGET');
   return u.origin;
 }
+// Root supplies this separate approval only after realpath/ownership checks of
+// the isolated checkout and these observed third-party files. No discovery or
+// filesystem trust claim is made by this lexical request guard.
+function approvedAssetPaths(env) {
+  if (env.PAPERCLIP_OBSERVER_APPROVED_ASSETS === undefined) return Object.freeze([]);
+  const input = env.PAPERCLIP_OBSERVER_APPROVED_ASSETS;
+  if (typeof input !== 'string' || input.length > 16384) fail('INVALID_ASSET_APPROVAL');
+  let approval; try { approval = JSON.parse(input); } catch { fail('INVALID_ASSET_APPROVAL'); }
+  const canonical = p => typeof p === 'string' && p.length > 1 && p.length <= 4096
+    && p.startsWith('/') && !/[\x00-\x20\x7f%?#\\]/.test(p) && resolve(p) === p;
+  if (!shape(approval, ['worktreeRoot', 'paths']) || !canonical(approval.worktreeRoot)
+    || !Array.isArray(approval.paths) || approval.paths.length !== 2 || new Set(approval.paths).size !== 2) fail('INVALID_ASSET_APPROVAL');
+  const prefix = `${approval.worktreeRoot}/node_modules/.pnpm/`;
+  const supported = [
+    /^vite@[^/]+\/node_modules\/vite\/dist\/client\/env\.mjs$/,
+    /^@mdxeditor\+editor@[^/]+\/node_modules\/@mdxeditor\/editor\/dist\/style\.css$/,
+  ];
+  if (approval.paths.some(p => !canonical(p) || !p.startsWith(prefix))
+    || supported.some(pattern => approval.paths.filter(p => pattern.test(p.slice(prefix.length))).length !== 1)) fail('INVALID_ASSET_APPROVAL');
+  return Object.freeze(approval.paths.map(p => `/@fs${p}`));
+}
 export function acceptanceConfig(env, m) {
   if (env.PAPERCLIP_OBSERVER_ACCEPTANCE !== 'true') fail('OPT_IN_REQUIRED');
   const origin = target(env.PAPERCLIP_OBSERVER_BASE_URL);
@@ -56,7 +77,7 @@ export function acceptanceConfig(env, m) {
     || !Number.isSafeInteger(m.invalidation.minimumSequence) || m.invalidation.minimumSequence < 0
     || !Number.isInteger(m.invalidation.timeoutMs) || m.invalidation.timeoutMs < 1 || m.invalidation.timeoutMs > 45000
     || !text(m.invalidation.expectedVisibleText, 200))) fail('INVALID_MANIFEST');
-  return { ...m, baseUrl: origin };
+  return { ...m, baseUrl: origin, approvedAssetPaths: approvedAssetPaths(env) };
 }
 
 /** Fixed local GET/HEAD allowlist; especially excludes read-looking provider/auth refresh endpoints. */
@@ -64,8 +85,16 @@ export function permittedRead(method, value, c) {
   if (!c || !['GET', 'HEAD'].includes(method)) return false;
   let u; try { u = new URL(value); } catch { return false; }
   if (u.origin !== c.baseUrl || u.username || u.password) return false;
+  // Reject traversal before WHATWG URL normalization can erase it. Never decode
+  // an encoded path into an approved asset or API route.
+  const rawPath = typeof value === 'string' ? /^https?:\/\/[^/?#]+([^?#]*)/i.exec(value)?.[1] : null;
+  if (rawPath === null || rawPath === undefined || /[\x00-\x20\x7f\\]/.test(rawPath)
+    || /(?:^|\/)\.{1,2}(?:\/|$)/.test(rawPath) || /%(?:2e|2f|5c|00|25)/i.test(rawPath)) return false;
   const p = u.pathname;
-  if (!p.startsWith('/api/')) return p === '/' || p === `/${c.companyPrefix}/agents/all` || /^\/(assets|src|node_modules|@vite|@react-refresh|brand)\//.test(p) || p === '/favicon.ico';
+  if (p.startsWith('/@fs')) return !u.search && !u.hash && c.approvedAssetPaths?.includes(p) === true;
+  if (!p.startsWith('/api/')) return p === '/' || p === `/${c.companyPrefix}/agents/all`
+    || /^\/(assets|src|node_modules|@vite|brand)\//.test(p)
+    || (!u.search && !u.hash && ['/@react-refresh', '/favicon.ico', '/favicon.svg', '/favicon-32x32.png', '/favicon-16x16.png'].includes(p));
   if (/quota|oauth|connections|secrets|invoke|wakeup|refresh|launch|cost-events/.test(p)) return false;
   if (['/api/health', '/api/auth/get-session', '/api/cli-auth/me', '/api/companies', '/api/instance/settings', '/api/instance/config'].includes(p)) return true;
   const root = `/api/companies/${c.companyId}`;
