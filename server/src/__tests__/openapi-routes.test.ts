@@ -23,6 +23,7 @@ const apiPrefixes: Record<string, string> = {
   "adapters.ts": "/api",
   "agents.ts": "/api",
   "org-chart.ts": "/api",
+  "external-observers.ts": "/api",
   "agent-project-access.ts": "/api",
   "agent-permission-grants.ts": "/api",
   "agent-interaction-permissions.ts": "/api",

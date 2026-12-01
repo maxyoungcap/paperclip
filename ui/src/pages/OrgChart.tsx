@@ -4,6 +4,8 @@ import { useResourceMemberships, useResourceMembershipMutation } from "@/hooks/u
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { createPortal } from "react-dom";
 import { useOrgLive } from "./org-chart/use-org-live";
+import { useExternalObservers, externalNodeKey, externalEvidence } from "./org-chart/use-external-observers";
+import { ExternalObserverCard, ExternalObserverDetails } from "./org-chart/ExternalObserverCard";
 import { OrgAgentDetails, TaskLink } from "./org-chart/OrgAgentDetails";
 import { availabilityLabel, orgStatusLabels, operationLabels, configuredModelLabel } from "./org-chart/live-format";
 import { Badge } from "@/components/ui/badge";
@@ -136,11 +138,17 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
   const location = useLocation();
   const [days, setDays] = useState(7);
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
+  const [selectedExternalId, setSelectedExternalId] = useState<string | null>(null);
+  const externalTrigger = useRef<HTMLElement | null>(null);
+  const external = useExternalObservers(selectedCompanyId);
+  const externalById = useMemo(() => new Map(external.items.map(item => [externalNodeKey(item.agent.sourceId, item.agent.externalAgentId), item])), [external.items]);
   const liveQuery = useOrgLive(selectedCompanyId, days);
   const liveView = useQueryView(liveQuery);
   const liveEvidenceReady = liveView.kind === "ready";
   const liveById = useMemo(() => new Map(liveQuery.data?.agents.map(agent => [agent.agentId, agent]) ?? []), [liveQuery.data]);
   useEffect(() => { setSelectedAgentId(null); }, [selectedCompanyId]);
+  useEffect(() => { setSelectedExternalId(null); }, [selectedCompanyId]);
+  useEffect(() => { if (!external.eligible || external.forbidden) setSelectedExternalId(null); }, [external.eligible, external.forbidden]);
   const simulateTasks = import.meta.env.DEV && new URLSearchParams(location.search).get("orgTasks") === "demo";
   // Import is floored server-side on cloud-managed instances (403 cloud_managed), so the
   // button is hidden rather than dead-ending. Export stays available. Both
@@ -165,6 +173,7 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
   });
   const orgTree = providedOrgTree ?? queriedOrgTree;
   const agents = providedAgents ?? queriedAgents;
+  const chartTree = useMemo(() => [...(orgTree ?? []), ...external.hierarchy], [orgTree, external.hierarchy]);
 
   const memberships = useResourceMemberships(selectedCompanyId);
   const membershipMutation = useResourceMembershipMutation(selectedCompanyId);
@@ -252,7 +261,7 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
     observer?.observe(container); window.addEventListener("resize", measure);
     return () => { observer?.disconnect(); window.removeEventListener("resize", measure); };
   }, [orgTree]);
-  const arrangement = useMemo(() => layoutOrganization(orgTree ?? [], { width: viewport.width, height: Math.max(0, viewport.height - topInset) }, geometry), [orgTree, viewport, geometry, topInset]);
+  const arrangement = useMemo(() => layoutOrganization(chartTree, { width: viewport.width, height: Math.max(0, viewport.height - topInset) }, geometry), [chartTree, viewport, geometry, topInset]);
   const layout = arrangement.roots;
   const allNodes = useMemo(() => flattenLayout(layout), [layout]);
   const nodesById = useMemo(() => new Map(allNodes.map(node => [node.id, node])), [allNodes]);
@@ -520,7 +529,7 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
     );
   }
 
-  if (orgTree && orgTree.length === 0) {
+  if (orgTree && orgTree.length === 0 && !external.eligible && !external.forbidden) {
     return <EmptyState icon={Network} message="No organizational hierarchy defined." />;
   }
 
@@ -588,6 +597,13 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
               : liveQuery.data && !liveEvidenceReady ? <span role="status">Live updates are paused. Availability is unknown; recorded chart details are retained. <button className="underline" onClick={liveView.retry}>Retry live data</button></span>
               : liveQuery.data ? `Updated ${formatDateTime(new Date(liveQuery.data.evaluatedAt), { includeSeconds: true, includeTimeZone: true })} · Availability is advisory · Pan/zoom to inspect; Fit shows the whole team` : "Loading runtime evidence…"}
           </div>
+          {(external.eligible || external.forbidden) && <div className="w-full text-xs text-muted-foreground" aria-label="External observation summary">
+            {external.forbidden ? <span>External observer access denied. <button className="underline" disabled={external.rechecking} onClick={external.retry}>Recheck access</button></span>
+              : <><span>External enrolled agents shown: {external.items.length} · recorded evidence: {external.items.filter(item => item.agent.observation !== null).length} · classified working: {external.items.filter(item => externalEvidence(item).state === 'working').length}. Native metrics above are separate.</span>
+                {external.loading && <span> Loading recorded sources…</span>}
+                {external.failed && <span> External evidence could not be refreshed. <button className="underline" onClick={external.retry}>Retry external evidence</button></span>}
+                {!external.loading && !external.items.length && !external.failed && <span> No external observations enrolled.</span>}</>}
+          </div>}
         </div>
         {/* SVG layer for edges */}
         <svg
@@ -605,7 +621,8 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
                   d={path}
                   fill="none"
                   className="org-reporting-edge"
-                  data-filter-match={matchingAgentIds ? matchingAgentIds.has(parent.id) && matchingAgentIds.has(child.id) : undefined}
+                  data-external-reporting-edge={externalById.has(parent.id) && externalById.has(child.id) ? true : undefined}
+                  data-filter-match={matchingAgentIds && !externalById.has(parent.id) ? matchingAgentIds.has(parent.id) && matchingAgentIds.has(child.id) : undefined}
                 />
               );
             })}
@@ -622,6 +639,17 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
           }}
         >
           {allNodes.map((node) => {
+            const observed = externalById.get(node.id);
+            if (observed) return <ExternalObserverCard key={node.id} item={observed} selected={selectedExternalId === node.id}
+              style={{ left: node.x, top: node.y, width: node.width, height: node.height }}
+              onOpen={trigger => { externalTrigger.current = trigger; setSelectedAgentId(null); setSelectedExternalId(node.id); }}
+              onClickCapture={event => { if (!suppressNextCardClick.current) return; suppressNextCardClick.current = false; event.preventDefault(); event.stopPropagation(); }}
+              onFocus={event => {
+                if (event.target !== event.currentTarget || !containerRef.current) return;
+                const card = event.currentTarget.getBoundingClientRect(), area = containerRef.current.getBoundingClientRect();
+                if (card.left < area.left || card.right > area.right || card.top < area.top + topInset || card.bottom > area.bottom)
+                  setPan({ x: area.width / 2 - (node.x + node.width / 2) * zoom, y: topInset + (area.height - topInset) / 2 - (node.y + node.height / 2) * zoom });
+              }} />;
             const agent = agentMap.get(node.id);
             const live = liveById.get(node.id);
             const adapterType = agent ? agentDisplayAdapterType(agent) : undefined;
@@ -632,7 +660,7 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
             const statusLabel = live && liveEvidenceReady ? orgStatusLabels[live.status] : "Unknown";
             const availability = availabilityLabel(live?.availability, Date.now(), !liveEvidenceReady);
             const starPending = membershipMutation.isPending && membershipMutation.variables?.resourceId === node.id;
-            const openAgent = () => setSelectedAgentId(node.id);
+            const openAgent = () => { setSelectedExternalId(null); setSelectedAgentId(node.id); };
             return (
               <Card key={node.id} data-org-card data-org-agent-id={node.id} data-leader={node.leader} data-tier={node.tier} data-depth={node.depth}
                 data-filter-match={matchingAgentIds ? matchingAgentIds.has(node.id) : undefined}
@@ -740,6 +768,9 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
         </>}
       </div>
       {selectedAgentId && agentMap.has(selectedAgentId) && <OrgAgentDetails key={`${selectedCompanyId}:${selectedAgentId}`} companyId={selectedCompanyId} agent={agentMap.get(selectedAgentId)!} days={days} onClose={() => setSelectedAgentId(null)} />}
+      {selectedExternalId && externalById.has(selectedExternalId) && <ExternalObserverDetails key={`${selectedCompanyId}:${selectedExternalId}`}
+        item={externalById.get(selectedExternalId)!} onClose={() => setSelectedExternalId(null)}
+        returnFocus={() => { if (externalTrigger.current?.isConnected) externalTrigger.current.focus(); }} />}
     </div>
   );
 }

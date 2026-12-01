@@ -37,6 +37,7 @@ describe('org detail evidence and run navigation', () => {
   let root: Root;
   let container: HTMLDivElement;
   beforeEach(() => {
+    vi.mocked(orgChartApi.agent).mockReset();
     client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
     client.setQueryData(key, detail());
     store = createConnectivityStore({ browserOnline: true, probe: async () => ({ reachable: true }) });
@@ -73,9 +74,16 @@ describe('org detail evidence and run navigation', () => {
   });
 
   it('shows a quiet reconnecting status when the first read fails offline without cached details', async () => {
+    const offlineReadError = new TypeError('Failed to fetch');
+    vi.mocked(orgChartApi.agent).mockRejectedValue(offlineReadError);
     client.getQueryCache().find({ queryKey: key })!.setState({ data: undefined, status: 'error', error: new TypeError('Failed to fetch'), fetchStatus: 'paused' });
     await act(async () => store.setBrowserOnline(false));
     await render();
+    // Observe the real mount refetch through completion, not an intermediate
+    // render that still holds the manually seeded transient cache error.
+    await act(async () => { await vi.waitFor(() => expect(client.getQueryState(key)?.fetchStatus).toBe('idle')); });
+    expect(orgChartApi.agent).toHaveBeenCalledWith('company-1', 'agent-b', 7, '');
+    expect(client.getQueryState(key)?.error).toBe(offlineReadError);
     expect(document.querySelector('[role="status"]')?.getAttribute('aria-label')).toContain('Reconnecting');
     expect(document.querySelector('[role="alert"]')).toBeNull();
     expect(document.body.textContent).not.toContain('Failed to fetch');

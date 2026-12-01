@@ -1,4 +1,7 @@
-import type { OrgNode } from "../../api/agents";
+/** Layout-only shape; native Agent and external observation entities remain distinct. */
+export interface ChartHierarchyNode {
+  id: string; name: string; role: string; status: string; reports: ChartHierarchyNode[];
+}
 
 export interface ChartGeometry {
   leaderWidth: number; leaderHeight: number;
@@ -43,9 +46,9 @@ function pack(blocks: Block[], columns: number, gap: number): Block {
 }
 
 /** Pack three fixed card tiers; keep source traversal and packing passes bounded. */
-export function layoutOrganization(roots: OrgNode[], viewport: { width: number; height: number }, g: ChartGeometry): Block & { maxFitZoom: number } {
+export function layoutOrganization(roots: ChartHierarchyNode[], viewport: { width: number; height: number }, g: ChartGeometry): Block & { maxFitZoom: number } {
   let count = 0;
-  const snapshot = (node: OrgNode): OrgNode => {
+  const snapshot = (node: ChartHierarchyNode): ChartHierarchyNode => {
     count++;
     const { reports, ...fields } = node;
     return { ...fields, reports: reports.map(snapshot) };
@@ -60,7 +63,7 @@ export function layoutOrganization(roots: OrgNode[], viewport: { width: number; 
   const availableHeight = Math.max(1, viewport.height - g.padding);
   const fitScale = (block: Block) => Math.min(availableWidth / block.width, availableHeight / block.height, maxFitZoom);
   const arrange = (columns: number): Block => {
-    const build = (node: OrgNode, depth: number): Block => {
+    const build = (node: ChartHierarchyNode, depth: number): Block => {
       const reports = node.reports;
       const leader = reports.length > 0;
       const tier = !leader ? 3 : depth === 0 ? 1 : 2;

@@ -1,3 +1,5 @@
+import { externalObservationSchema, externalObservationBatchSchema, externalAssignmentSchema } from '@paperclipai/shared';
+import { externalObserverEnrollmentSchema } from '../services/external-observers/validation.js';
 import { createAgentSetupProgressSchema, setAgentSetupChecklistSchema, updateAgentSetupItemSchema, finishAgentSetupSchema } from "@paperclipai/shared";
 import { catalogTeamInstallSchema, catalogTeamPreviewSchema, updateWorkspacePreferenceSchema, issueDocumentBatchQuerySchema } from "@paperclipai/shared";
 import { MUSE_ASSET_VERSION, museStopBoundarySchema, museDetectorCleanupAttestationSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@paperclipai/shared";
@@ -8331,6 +8333,36 @@ registry.registerPath({
   request: { params: z.object({ companyId: z.string(), taskId: z.uuid() }), body: jsonBody(recordOrgReviewSchema) },
   responses: { 200: r.ok(orgRecordedReviewSchema), 201: r.ok(orgRecordedReviewSchema), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
 });
+
+// Administrative external observations are a separate namespace, never native agents or runs.
+const observerSourceStatusSchema = z.object({
+  origin: z.literal('external_observation'), sourceId: z.uuid(), companyId: z.uuid(), displayName: z.string(), collectorEpoch: z.uuid(),
+  lastSequence: z.number().int().nullable(), collectedAt: z.number().nullable(), receivedAt: z.number().nullable(), freshness: z.enum(['fresh', 'stale', 'unknown']),
+  coverage: z.object({ complete: z.boolean(), enrolledCount: z.number().int(), observedCount: z.number().int() }), retentionDays: z.literal(7),
+  capacity: z.object({ state: z.enum(['available', 'full']), batchLimit: z.number(), byteLimit: z.number(), acceptedBatches: z.number(), acceptedBytes: z.number() }),
+});
+const observerObservationProjectionSchema = externalObservationSchema.extend({ reportedState: externalObservationSchema.shape.state,
+  freshness: z.enum(['fresh', 'stale', 'unknown']), collectedAt: z.number(), receivedAt: z.number(),
+  assignments: z.array(externalAssignmentSchema.extend({ url: z.url() })),
+});
+const observerAgentProjectionSchema = z.object({ origin: z.literal('external_observation'), externalAgentId: z.uuid(), sourceId: z.uuid(), displayName: z.string(),
+  roleKind: externalObservationSchema.shape.roleKind, providerKind: externalObservationSchema.shape.providerKind,
+  reportsToExternalAgentId: z.uuid().nullable(), observation: observerObservationProjectionSchema.nullable() });
+const observerSourceParams = z.object({ companyId: z.uuid(), sourceId: z.uuid() });
+const observerDescription = 'Requires authenticated board, existing instance-administrator authority (including authoritative local_implicit), and company access under existing authorization semantics. No observer data is visible to native/nonadministrator actors. No-store, bounded external observations only; no native agent/run/cost/review mutation, providers or execution authority. Freshness is recomputed from source and server times. Recorded billing and remaining allowance stay unknown. Private enrollment/audit stays separate from company-readable activity.';
+registry.registerPath({ method: 'post', path: '/api/companies/{companyId}/org-observers', tags: ['agents'], summary: 'Explicitly enroll an administrative external observer source', description: observerDescription,
+  request: { params: z.object({ companyId: z.uuid() }), body: jsonBody(externalObserverEnrollmentSchema) },
+  responses: { 201: r.ok(z.object({ source: observerSourceStatusSchema, enrollment: z.object({ sourceKey: z.string(), collectorEpoch: z.uuid(), agents: z.array(z.object({ agentKey: z.string(), externalAgentId: z.uuid() })) }) })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict } });
+registry.registerPath({ method: 'get', path: '/api/companies/{companyId}/org-observers', tags: ['agents'], summary: 'List at most twenty enrolled external sources', description: observerDescription,
+  request: { params: z.object({ companyId: z.uuid() }) }, responses: { 200: r.ok(z.object({ sources: z.array(observerSourceStatusSchema).max(20) })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden } });
+registry.registerPath({ method: 'get', path: '/api/companies/{companyId}/org-observers/{sourceId}/status', tags: ['agents'], summary: 'Read active collector epoch and sequence resume status', description: observerDescription,
+  request: { params: observerSourceParams }, responses: { 200: r.ok(observerSourceStatusSchema), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound } });
+registry.registerPath({ method: 'get', path: '/api/companies/{companyId}/org-observers/{sourceId}', tags: ['agents'], summary: 'Read at most one hundred enrolled external observation nodes', description: observerDescription,
+  request: { params: observerSourceParams }, responses: { 200: r.ok(z.object({ source: observerSourceStatusSchema, agents: z.array(observerAgentProjectionSchema).max(100) })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound } });
+registry.registerPath({ method: 'get', path: '/api/companies/{companyId}/org-observers/{sourceId}/agents/{externalAgentId}', tags: ['agents'], summary: 'Read a scoped external observation detail without native actions', description: observerDescription,
+  request: { params: observerSourceParams.extend({ externalAgentId: z.uuid() }) }, responses: { 200: r.ok(z.object({ source: observerSourceStatusSchema, agent: observerAgentProjectionSchema })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound } });
+registry.registerPath({ method: 'post', path: '/api/companies/{companyId}/org-observers/{sourceId}/batches', tags: ['agents'], summary: 'Accept a strictly bounded epoch/sequence external observation batch', description: observerDescription + ' Exact digest replay is idempotent; changed replay, wrong epoch, older sequence or finite storage capacity returns409 without advancing latest. Maximum256KiB/100nodes. Stored observations have7day eligibility; no pruning job.',
+  request: { params: observerSourceParams, body: jsonBody(externalObservationBatchSchema) }, responses: { 200: r.ok(z.object({ accepted: z.literal(true), replayed: z.literal(true), source: observerSourceStatusSchema })), 201: r.ok(z.object({ accepted: z.literal(true), replayed: z.literal(false), source: observerSourceStatusSchema })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 413: r.payloadTooLarge } });
 
 // ─── Heartbeat runs ──────────────────────────────────────────────────────────
 

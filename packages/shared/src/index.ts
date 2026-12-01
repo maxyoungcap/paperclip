@@ -3195,3 +3195,4 @@ export { recordOrgReviewSchema } from './validators/org-chart.js';
 export type { OrgAvailability, OrgAgentOperations, OrgWorkMetrics, OrgAssignment, OrgLiveAgent, OrgReview, OrgLiveChart, OrgAgentDetail } from './types/org-chart.js';
 export type { ExternalAssignment, ExternalObservation, ExternalObservationBatch } from './types/external-observer.js';
 export { externalAssignmentSchema, externalObservationSchema, externalObservationBatchSchema } from './validators/external-observer.js';
+export type { ExternalObserverEnrollmentInput, ExternalObserverSourceStatus, ExternalObserverEnrollmentResponse, ExternalObserverObservationProjection, ExternalObserverAgentProjection, ExternalObserverSourceProjection, ExternalObserverAgentDetail, ExternalObserverBatchResponse } from './types/external-observer-api.js';
