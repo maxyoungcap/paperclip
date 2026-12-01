@@ -1,8 +1,9 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCompanyLiveEvent } from '../../context/LiveUpdatesProvider';
 import { orgChartApi } from '../../api/org-chart';
+import { queryKeys } from '../../lib/queryKeys';
 
-export const orgLiveKey = (companyId: string) => ['org-live', companyId] as const;
+export const orgLiveKey = (companyId: string) => [...queryKeys.org(companyId), 'live'] as const;
 const refreshEvents = new Set(['heartbeat.run.queued', 'heartbeat.run.status', 'agent.status', 'activity.logged', 'agent.runtime_state.updated']);
 export function useOrgLive(companyId: string | null, days: number) {
   const client = useQueryClient();

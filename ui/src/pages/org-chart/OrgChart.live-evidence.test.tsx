@@ -7,6 +7,8 @@ import type { Agent, OrgLiveChart } from '@paperclipai/shared';
 import { ConnectivityProvider, createConnectivityStore, type ConnectivityStore } from '../../lib/connectivity';
 import { OrgChart } from '../OrgChart';
 import { orgLiveKey } from './use-org-live';
+import { queryKeys } from '../../lib/queryKeys';
+import { orgChartApi } from '../../api/org-chart';
 
 vi.mock('../../api/org-chart', () => ({ orgChartApi: { chart: vi.fn() } }));
 vi.mock('../../lib/router', () => ({ useLocation: () => ({ search: '' }), Link: ({ to, children }: { to: string; children: React.ReactNode }) => <a href={to}>{children}</a> }));
@@ -74,6 +76,18 @@ describe('live org chart evidence', () => {
     await render();
     expect(card().textContent).toContain('Availability unknown');
     expect(availableCount()).toBe('?');
+  });
+
+  it('refreshes live evidence when the company hierarchy is invalidated after an agent change', async () => {
+    const refreshed: OrgLiveChart = { ...chart, agents: chart.agents.map(agent => ({ ...agent, status: 'paused', availability: { ...agent.availability, kind: 'paused', reason: 'Setup changed' } })) };
+    vi.mocked(orgChartApi.chart).mockResolvedValue(refreshed);
+    client.setQueryData([...orgLiveKey('another-company'), 'chart', 7], chart);
+    await render();
+    expect(card().textContent).toContain('Available now');
+    await act(async () => { await client.invalidateQueries({ queryKey: queryKeys.org('company-1') }); });
+    await vi.waitFor(() => expect(card().textContent).toContain('Paused'));
+    expect(card().textContent).not.toContain('Available now');
+    expect(client.getQueryState([...orgLiveKey('another-company'), 'chart', 7])?.isInvalidated).toBe(false);
   });
 
   it('preserves available evidence during a healthy background refresh', async () => {
