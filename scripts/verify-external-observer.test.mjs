@@ -151,3 +151,27 @@ test('request guard denies encoded/dot traversal, lookalikes, arbitrary @fs and 
     `${base}/src/../api/secrets`,
   ]) assert.equal(permittedRead('GET', url, c), false, url);
 });
+
+const qualifiedBootstrapPaths = ['/api/instance/settings/experimental', '/api/workspace-preferences/me', `/api/companies/${company}/primary-agent/me`, '/fonts/InterVariable.woff2'];
+for (const path of qualifiedBootstrapPaths) test(`qualified shell bootstrap exact read ${path}`, () => {
+  const c = acceptanceConfig(env(), manifest());
+  assert.equal(permittedRead('GET', `${base}${path}`, c), true);
+  assert.equal(permittedRead('HEAD', `${base}${path}`, c), true);
+  for (const method of ['POST', 'PATCH', 'PUT', 'DELETE']) assert.equal(permittedRead(method, `${base}${path}`, c), false);
+});
+test('new bootstrap reads deny fields, queries, traversal, siblings, foreign companies and origins', () => {
+  const c = acceptanceConfig(env(), manifest());
+  for (const path of qualifiedBootstrapPaths) {
+    for (const suffix of ['?companyId='+source, '?path=/api/secrets', '#extra', '/child', '-lookalike']) {
+      assert.equal(permittedRead('GET', `${base}${path}${suffix}`, c), false, path+suffix);
+    }
+    for (const origin of ['http://127.0.0.1:3121', 'https://example.com:3120', 'http://user:pass@127.0.0.1:3120']) {
+      assert.equal(permittedRead('GET', `${origin}${path}`, c), false, origin+path);
+    }
+  }
+  for (const path of [`/api/companies/${source}/primary-agent/me`, `/api/companies/${company}/primary-agent/other`,
+    '/api/workspace-preferences/other', '/api/instance/settings/experimental/../secrets', '/api/instance/settings/%65xperimental',
+    '/fonts/Other.woff2', '/fonts/%49nterVariable.woff2', `/api/companies/${company}/providers/quota`]) {
+    assert.equal(permittedRead('GET', `${base}${path}`, c), false, path);
+  }
+});

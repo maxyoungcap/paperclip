@@ -94,7 +94,12 @@ export function permittedRead(method, value, c) {
   if (p.startsWith('/@fs')) return !u.search && !u.hash && c.approvedAssetPaths?.includes(p) === true;
   if (!p.startsWith('/api/')) return p === '/' || p === `/${c.companyPrefix}/agents/all`
     || /^\/(assets|src|node_modules|@vite|brand)\//.test(p)
-    || (!u.search && !u.hash && ['/@react-refresh', '/favicon.ico', '/favicon.svg', '/favicon-32x32.png', '/favicon-16x16.png'].includes(p));
+    || (!u.search && !u.hash && ['/@react-refresh', '/favicon.ico', '/favicon.svg', '/favicon-32x32.png', '/favicon-16x16.png', '/fonts/InterVariable.woff2'].includes(p));
+  // Source-qualified shell bootstrap reads. Experimental settings may initialize
+  // the isolated instance's singleton; root explicitly permits that fixture GET.
+  // Preferences/primary-agent reads do not create agents. No queries/children.
+  if (['/api/instance/settings/experimental', '/api/workspace-preferences/me',
+    `/api/companies/${c.companyId}/primary-agent/me`].includes(p)) return !u.search && !u.hash;
   if (/quota|oauth|connections|secrets|invoke|wakeup|refresh|launch|cost-events/.test(p)) return false;
   if (['/api/health', '/api/auth/get-session', '/api/cli-auth/me', '/api/companies', '/api/instance/settings', '/api/instance/config'].includes(p)) return true;
   const root = `/api/companies/${c.companyId}`;
