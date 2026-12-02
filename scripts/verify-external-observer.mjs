@@ -100,6 +100,9 @@ export function permittedRead(method, value, c) {
   // Preferences/primary-agent reads do not create agents. No queries/children.
   if (['/api/instance/settings/experimental', '/api/workspace-preferences/me',
     `/api/companies/${c.companyId}/primary-agent/me`].includes(p)) return !u.search && !u.hash;
+  // Exact company-scoped saved connection-name metadata only (source-qualified).
+  // Uses the already-approved settings bootstrap; no usage/refresh/credential API.
+  if (p === `/api/companies/${c.companyId}/ai-connections`) return !u.search && !u.hash && !/[?#]/.test(value);
   if (/quota|oauth|connections|secrets|invoke|wakeup|refresh|launch|cost-events/.test(p)) return false;
   if (['/api/health', '/api/auth/get-session', '/api/cli-auth/me', '/api/companies', '/api/instance/settings', '/api/instance/config'].includes(p)) return true;
   const root = `/api/companies/${c.companyId}`;

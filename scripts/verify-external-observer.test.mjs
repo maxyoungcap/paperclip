@@ -175,3 +175,26 @@ test('new bootstrap reads deny fields, queries, traversal, siblings, foreign com
     assert.equal(permittedRead('GET', `${base}${path}`, c), false, path);
   }
 });
+
+test('qualified same-company connection-name metadata admits only exact GET and HEAD', () => {
+  const c = acceptanceConfig(env(), manifest());
+  const url = base + '/api/companies/' + company + '/ai-connections';
+  assert.equal(permittedRead('GET', url, c), true);
+  assert.equal(permittedRead('HEAD', url, c), true);
+});
+test('connection-name exception refuses mutations, queries, fragments, children, lookalikes and other authorities', () => {
+  const c = acceptanceConfig(env(), manifest());
+  const url = base + '/api/companies/' + company + '/ai-connections';
+  for (const method of ['POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']) assert.equal(permittedRead(method, url, c), false, method);
+  for (const other of [
+    url + '?agentId=' + manager, url + '?', url + '#', url + '#extra',
+    url + '/', url + '/usage', url + '/' + manager + '/usage', url + '/refresh',
+    url + '-other', url.replace('ai-connections', 'ai-connection-pools'),
+    url.replace(company, source), url.replace(base, 'http://127.0.0.1:3121'),
+    url.replace(base, 'https://example.com:3120'), url.replace('http://', 'http://user:password@'),
+    url.replace('/ai-connections', '/x/../ai-connections'),
+    url.replace('/ai-connections', '/%2e/ai-connections'),
+    url.replace('/ai-connections', '/%252e/ai-connections'),
+    url.replace('/ai-connections', '/ai-%63onnections'),
+  ]) for (const method of ['GET', 'HEAD']) assert.equal(permittedRead(method, other, c), false, other);
+});
