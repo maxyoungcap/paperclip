@@ -1,11 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { and, asc, eq } from 'drizzle-orm';
-import { companies, externalObserverSources as sources, externalObserverAgents as observerAgents, externalObserverObservations as batches, type Db } from '@paperclipai/db';
-import type { ExternalObservation, ExternalObserverAgentProjection, ExternalObserverSourceStatus } from '@paperclipai/shared';
+import { and, asc, eq, isNull } from 'drizzle-orm';
+import { activityLog, companies, externalObserverSources as sources, externalObserverAgents as observerAgents, externalObserverObservations as batches, type Db } from '@paperclipai/db';
+import type { ExternalObservation, ExternalObserverAgentProjection, ExternalObserverSourceStatus, ExternalObserverRoster, ExternalObserverRosterReconcileResponse } from '@paperclipai/shared';
 import { externalObservationSchema } from '@paperclipai/shared';
 import { badRequest, conflict, notFound } from '../../errors.js';
 import { publishLiveEvent } from '../live-events.js';
-import { canonicalJSON, parseBatch, parseEnrollment } from './validation.js';
+import { canonicalJSON, parseBatch, parseEnrollment, parseRoster } from './validation.js';
 export const OBSERVER_LIMITS = Object.freeze({ sourceCount: 20, batches: 4096, bytes: 256 * 1024 * 1024, retentionMs: 7 * 86400_000, freshnessMs: 45_000 });
 type Source = typeof sources.$inferSelect;
 type Agent = typeof observerAgents.$inferSelect;
@@ -51,6 +51,7 @@ export function observerStatus(source: Source, now: number): ExternalObserverSou
 function projection(agent: Agent, now: number): ExternalObserverAgentProjection {
   const result: ExternalObserverAgentProjection = { origin: 'external_observation', externalAgentId: agent.id, sourceId: agent.sourceId, displayName: agent.displayName,
     roleKind: agent.roleKind, providerKind: agent.providerKind, reportsToExternalAgentId: agent.reportsToExternalAgentId, observation: null };
+  if (agent.retiredAt) { result.lifecycle = 'retired'; return result; }
   const stored = agent.latestObservation;
   if (!stored || !agent.collectedAt || !agent.receivedAt || now - agent.receivedAt.getTime() > OBSERVER_LIMITS.retentionMs) return result;
   const { observerFence: _privateFence, ...publicFields } = stored;
@@ -68,6 +69,14 @@ function projection(agent: Agent, now: number): ExternalObserverAgentProjection 
     collectedAt: agent.collectedAt.getTime(), receivedAt: agent.receivedAt.getTime(),
     assignments: observed.assignments.map(assignment => ({ ...assignment, url: `https://desk.capbpm.com/issues/${assignment.ticketId}` })) };
   return result;
+}
+function rosterProjection(source: Source, agents: Agent[]): ExternalObserverRoster {
+  const keys = new Map(agents.map(a => [a.id, a.agentKey]));
+  const members = agents.map(a => ({ agentKey: a.agentKey, externalAgentId: a.id, displayName: a.displayName,
+    roleKind: a.roleKind, providerKind: a.providerKind, reportsToAgentKey: a.reportsToExternalAgentId ? keys.get(a.reportsToExternalAgentId)! : null,
+    lifecycle: a.retiredAt ? 'retired' as const : 'included' as const, retiredAt: a.retiredAt?.getTime() ?? null })).sort((a, b) => a.agentKey.localeCompare(b.agentKey));
+  const rosterDigest = createHash('sha256').update(canonicalJSON(members)).digest('hex');
+  return { sourceId: source.id, rosterRevision: source.rosterRevision, rosterDigest, collectorEpoch: source.collectorEpoch, members };
 }
 /** Existing admin authorization is checked in routes before these scoped operations. No provider/network dependency exists. */
 export function externalObserverService(db: Db, options: { now?: () => number; publish?: typeof publishLiveEvent } = {}) {
@@ -107,11 +116,78 @@ export function externalObserverService(db: Db, options: { now?: () => number; p
       return db.transaction(async tx => {
         const [found] = await tx.select().from(sources).where(scope(companyId, sourceId)).for('share');
         if (!found) throw notFound('External source not found');
-        const roster = await tx.select().from(observerAgents).where(and(eq(observerAgents.companyId, companyId), eq(observerAgents.sourceId, sourceId))).orderBy(asc(observerAgents.agentKey)).limit(100);
+        const base = and(eq(observerAgents.companyId, companyId), eq(observerAgents.sourceId, sourceId));
         const readAt = now();
-        if (agentId) { const agent = roster.find(a => a.id === agentId); if (!agent) throw notFound('External agent not found'); return { source: observerStatus(found, readAt), agent: projection(agent, readAt) }; }
+        if (agentId) {
+          const [agent] = await tx.select().from(observerAgents).where(and(base, eq(observerAgents.id, agentId)));
+          if (!agent) throw notFound('External agent not found');
+          return { source: observerStatus(found, readAt), agent: projection(agent, readAt) };
+        }
+        const roster = await tx.select().from(observerAgents).where(and(base, isNull(observerAgents.retiredAt))).orderBy(asc(observerAgents.agentKey)).limit(100);
         return { source: observerStatus(found, readAt), agents: roster.map(a => projection(a, readAt)) };
       });
+    },
+    async roster(companyId: string, sourceId: string) {
+      return db.transaction(async tx => {
+        const [found] = await tx.select().from(sources).where(scope(companyId, sourceId)).for('share');
+        if (!found) throw notFound('External source not found');
+        const agents = await tx.select().from(observerAgents).where(and(eq(observerAgents.companyId, companyId), eq(observerAgents.sourceId, sourceId)));
+        return rosterProjection(found, agents);
+      });
+    },
+    async reconcile(companyId: string, sourceId: string, body: unknown, raw: Buffer | undefined, userId: string) {
+      const input = parseRoster(body, raw), digest = createHash('sha256').update(canonicalJSON(input)).digest('hex');
+      const response = await db.transaction(async tx => {
+        const [found] = await tx.select().from(sources).where(scope(companyId, sourceId)).for('update');
+        if (!found) throw notFound('External source not found');
+        if (found.rosterReceipt?.requestId === input.requestId) {
+          if (found.rosterReceipt.digest !== digest) throw conflict('Roster request identity has a different payload');
+          return { ...found.rosterReceipt.response, replayed: true };
+        }
+        if (input.expectedRevision !== found.rosterRevision) throw conflict('Roster revision is not current');
+        const agentScope = and(eq(observerAgents.companyId, companyId), eq(observerAgents.sourceId, sourceId));
+        const previous = await tx.select().from(observerAgents).where(agentScope);
+        const existing = new Map(previous.map(a => [a.agentKey, a]));
+        const included = new Set(input.agents.map(a => a.agentKey)), retired = new Set(input.retireAgentKeys);
+        if (previous.some(a => !a.retiredAt && !included.has(a.agentKey) && !retired.has(a.agentKey))) throw conflict('Every included identity must be retained or explicitly retired');
+        if (input.retireAgentKeys.some(key => !existing.has(key))) throw conflict('Cannot retire an unknown identity');
+        if (previous.length + input.agents.filter(a => !existing.has(a.agentKey)).length > 1000) throw conflict('Roster lifetime capacity reached');
+        for (const agent of input.agents) {
+          const old = existing.get(agent.agentKey);
+          if (old && (old.roleKind !== agent.roleKind || old.providerKind !== agent.providerKind)) throw conflict('Logical identity cannot be retargeted');
+        }
+        const crosswalk = new Map(previous.map(a => [a.agentKey, a.id]));
+        for (const agent of input.agents) if (!crosswalk.has(agent.agentKey)) crosswalk.set(agent.agentKey, randomUUID());
+        const applied = previous.some(a => !a.retiredAt && retired.has(a.agentKey)) || input.agents.some(a => {
+          const old = existing.get(a.agentKey);
+          return !old || !!old.retiredAt || old.displayName !== a.displayName
+            || old.reportsToExternalAgentId !== (a.reportsToAgentKey ? crosswalk.get(a.reportsToAgentKey)! : null);
+        });
+        let updated = found;
+        if (applied) {
+          if (found.rosterRevision >= 2147483647) throw conflict('Roster revision capacity reached');
+          const at = new Date(now());
+          // Preserve immutable observations and private attempt fences across membership epochs.
+          await tx.update(observerAgents).set({ collectedAt: null, receivedAt: null }).where(agentScope);
+          for (const key of retired) await tx.update(observerAgents).set({ retiredAt: existing.get(key)!.retiredAt ?? at })
+            .where(and(agentScope, eq(observerAgents.agentKey, key)));
+          for (const agent of input.agents) {
+            const values = { displayName: agent.displayName, reportsToExternalAgentId: agent.reportsToAgentKey ? crosswalk.get(agent.reportsToAgentKey)! : null, retiredAt: null };
+            if (existing.has(agent.agentKey)) await tx.update(observerAgents).set(values).where(and(agentScope, eq(observerAgents.agentKey, agent.agentKey)));
+            else await tx.insert(observerAgents).values({ ...values, id: crosswalk.get(agent.agentKey)!, companyId, sourceId, agentKey: agent.agentKey, roleKind: agent.roleKind, providerKind: agent.providerKind });
+          }
+          [updated] = await tx.update(sources).set({ rosterRevision: found.rosterRevision + 1, collectorEpoch: randomUUID(), enrolledCount: input.agents.length,
+            lastSequence: -1, lastDigest: null, collectedAt: null, receivedAt: null,
+            coverage: { complete: false, enrolledCount: input.agents.length, observedCount: 0 } }).where(scope(companyId, sourceId)).returning();
+          await tx.insert(activityLog).values({ companyId, actorType: 'user', actorId: userId, action: 'company.updated', entityType: 'company', entityId: companyId });
+        }
+        const agents = await tx.select().from(observerAgents).where(agentScope);
+        const result: ExternalObserverRosterReconcileResponse = { applied, replayed: false, roster: rosterProjection(updated!, agents) };
+        await tx.update(sources).set({ rosterReceipt: { requestId: input.requestId, digest, response: result, appliedByUserId: userId, at: now() } }).where(scope(companyId, sourceId));
+        return result;
+      });
+      if (response.applied && !response.replayed) invalidate(companyId);
+      return response;
     },
     async ingest(companyId: string, sourceId: string, body: unknown, userId: string) {
       const batch = parseBatch(body), canonical = canonicalJSON(batch), bytes = Buffer.byteLength(canonical), digest = createHash('sha256').update(canonical).digest('hex');
@@ -127,7 +203,7 @@ export function externalObserverService(db: Db, options: { now?: () => number; p
         if (found.acceptedBatches >= OBSERVER_LIMITS.batches || found.acceptedBytes + bytes > OBSERVER_LIMITS.bytes) throw conflict('Observation storage capacity reached; latest state retained');
         const receivedAt = now();
         if (batch.collectedAt > receivedAt) throw badRequest('Collector time cannot be in the future');
-        const roster = await tx.select().from(observerAgents).where(and(eq(observerAgents.companyId, companyId), eq(observerAgents.sourceId, sourceId)));
+        const roster = await tx.select().from(observerAgents).where(and(eq(observerAgents.companyId, companyId), eq(observerAgents.sourceId, sourceId), isNull(observerAgents.retiredAt)));
         if (batch.coverage.enrolledCount !== roster.length) throw badRequest('Coverage must use enrolled source membership');
         const fences = new Map<string, AttemptFence | undefined>();
         for (const node of batch.observations) {

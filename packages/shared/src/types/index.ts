@@ -1233,4 +1233,4 @@ export * from "./task-workspace.js";
 export type { BoardBootstrap, BoardBootstrapSession } from "./board-bootstrap.js";
 export type { OrgAvailability, OrgWorkMetrics, OrgAssignment, OrgAgentOperations, OrgLiveAgent, OrgReview, OrgLiveChart, OrgAgentDetail } from './org-chart.js';
 export type { ExternalAssignment, ExternalObservation, ExternalObservationBatch } from './external-observer.js';
-export type { ExternalObserverEnrollmentInput, ExternalObserverSourceStatus, ExternalObserverEnrollmentResponse, ExternalObserverObservationProjection, ExternalObserverAgentProjection, ExternalObserverSourceProjection, ExternalObserverAgentDetail, ExternalObserverBatchResponse } from './external-observer-api.js';
+export type { ExternalObserverEnrollmentInput, ExternalObserverSourceStatus, ExternalObserverEnrollmentResponse, ExternalObserverObservationProjection, ExternalObserverAgentProjection, ExternalObserverSourceProjection, ExternalObserverAgentDetail, ExternalObserverBatchResponse, ExternalObserverRosterRequest, ExternalObserverRoster, ExternalObserverRosterReconcileResponse } from './external-observer-api.js';

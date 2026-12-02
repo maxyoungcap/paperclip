@@ -75,3 +75,26 @@ export const externalObservationBatchSchema = z.object({
     }
   }
 });
+
+/** Administrative membership metadata only; no observation/credential authority. */
+export const externalObserverRosterAgentSchema = z.object({
+  agentKey: key, displayName: z.string().regex(/^[\p{L}\p{N}][\p{L}\p{N} .,'()_-]{0,79}$/u),
+  roleKind: externalObservationSchema.shape.roleKind, providerKind: externalObservationSchema.shape.providerKind,
+  reportsToAgentKey: key.nullable(),
+}).strict();
+export const externalObserverRosterReconcileSchema = z.object({
+  schemaVersion: z.literal(1), requestId: z.uuid(), expectedRevision: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  agents: z.array(externalObserverRosterAgentSchema).max(100), retireAgentKeys: z.array(key).max(1000),
+}).strict().superRefine((value, ctx) => {
+  const parents = new Map(value.agents.map(a => [a.agentKey, a.reportsToAgentKey]));
+  const retired = new Set(value.retireAgentKeys);
+  if (parents.size !== value.agents.length || retired.size !== value.retireAgentKeys.length
+    || value.agents.some(a => retired.has(a.agentKey))) ctx.addIssue({ code: 'custom', message: 'Roster keys must be unique and disjoint' });
+  for (const node of value.agents) {
+    const seen = new Set<string>(); let current: string | null | undefined = node.agentKey;
+    while (current) {
+      if (!parents.has(current) || seen.has(current)) { ctx.addIssue({ code: 'custom', message: 'Included hierarchy must be acyclic and complete' }); break; }
+      seen.add(current); current = parents.get(current);
+    }
+  }
+});

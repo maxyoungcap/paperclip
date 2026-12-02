@@ -19,6 +19,11 @@ export function externalObserverRoutes(db: Db) {
   router.use('/companies/:companyId/org-observers', (req, res, next) => { access(req); res.set('Cache-Control', 'no-store'); next(); });
   router.post('/companies/:companyId/org-observers', async (req, res) => { const companyId = access(req); res.status(201).json(await service.enroll(companyId, req.body, req.actor.userId ?? 'instance-admin')); });
   router.get('/companies/:companyId/org-observers', async (req, res) => { res.json(await service.list(access(req))); });
+  router.get('/companies/:companyId/org-observers/:sourceId/roster', async (req, res) => { res.json(await service.roster(access(req), id(req, 'sourceId'))); });
+  router.post('/companies/:companyId/org-observers/:sourceId/roster/reconcile', async (req, res) => {
+    const companyId = access(req);
+    res.json(await service.reconcile(companyId, id(req, 'sourceId'), req.body, (req as Request & { rawBody?: Buffer }).rawBody, req.actor.userId ?? 'instance-admin'));
+  });
   router.get('/companies/:companyId/org-observers/:sourceId/status', async (req, res) => { res.json(await service.status(access(req), id(req, 'sourceId'))); });
   router.get('/companies/:companyId/org-observers/:sourceId', async (req, res) => { res.json(await service.detail(access(req), id(req, 'sourceId'))); });
   router.get('/companies/:companyId/org-observers/:sourceId/agents/:externalAgentId', async (req, res) => { res.json(await service.detail(access(req), id(req, 'sourceId'), id(req, 'externalAgentId'))); });

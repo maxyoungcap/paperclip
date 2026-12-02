@@ -1057,4 +1057,4 @@ export * from "./skill-source.js";
 export * from "./agent-commentary.js";
 export * from "./task-workspace.js";
 export * from "./workspace-repository.js";
-export { externalAssignmentSchema, externalObservationSchema, externalObservationBatchSchema } from './external-observer.js';
+export { externalAssignmentSchema, externalObservationSchema, externalObservationBatchSchema, externalObserverRosterAgentSchema, externalObserverRosterReconcileSchema } from './external-observer.js';

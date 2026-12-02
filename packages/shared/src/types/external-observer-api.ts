@@ -24,7 +24,23 @@ export interface ExternalObserverAgentProjection {
   origin: 'external_observation'; externalAgentId: string; sourceId: string; displayName: string;
   roleKind: ExternalObservation['roleKind']; providerKind: ExternalObservation['providerKind']; reportsToExternalAgentId: string | null;
   observation: ExternalObserverObservationProjection | null;
+  /** Present only for explicit retired-identity detail; omitted means included. */
+  lifecycle?: 'retired';
 }
 export interface ExternalObserverSourceProjection { source: ExternalObserverSourceStatus; agents: ExternalObserverAgentProjection[] }
 export interface ExternalObserverAgentDetail { source: ExternalObserverSourceStatus; agent: ExternalObserverAgentProjection }
 export interface ExternalObserverBatchResponse { accepted: true; replayed: boolean; source: ExternalObserverSourceStatus }
+
+export interface ExternalObserverRosterRequest {
+  schemaVersion: 1; requestId: string; expectedRevision: number;
+  agents: ExternalObserverEnrollmentInput['agents']; retireAgentKeys: string[];
+}
+export interface ExternalObserverRoster {
+  sourceId: string; rosterRevision: number; rosterDigest: string; collectorEpoch: string;
+  members: (ExternalObserverEnrollmentInput['agents'][number] & {
+    externalAgentId: string; lifecycle: 'included' | 'retired'; retiredAt: number | null;
+  })[];
+}
+export interface ExternalObserverRosterReconcileResponse {
+  applied: boolean; replayed: boolean; roster: ExternalObserverRoster;
+}

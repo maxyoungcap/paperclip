@@ -1,4 +1,4 @@
-import { externalObservationSchema, externalObservationBatchSchema, externalAssignmentSchema } from '@paperclipai/shared';
+import { externalObservationSchema, externalObservationBatchSchema, externalAssignmentSchema, externalObserverRosterAgentSchema, externalObserverRosterReconcileSchema } from '@paperclipai/shared';
 import { externalObserverEnrollmentSchema } from '../services/external-observers/validation.js';
 import { createAgentSetupProgressSchema, setAgentSetupChecklistSchema, updateAgentSetupItemSchema, finishAgentSetupSchema } from "@paperclipai/shared";
 import { catalogTeamInstallSchema, catalogTeamPreviewSchema, updateWorkspacePreferenceSchema, issueDocumentBatchQuerySchema } from "@paperclipai/shared";
@@ -8347,9 +8347,16 @@ const observerObservationProjectionSchema = externalObservationSchema.extend({ r
 });
 const observerAgentProjectionSchema = z.object({ origin: z.literal('external_observation'), externalAgentId: z.uuid(), sourceId: z.uuid(), displayName: z.string(),
   roleKind: externalObservationSchema.shape.roleKind, providerKind: externalObservationSchema.shape.providerKind,
-  reportsToExternalAgentId: z.uuid().nullable(), observation: observerObservationProjectionSchema.nullable() });
+  reportsToExternalAgentId: z.uuid().nullable(), observation: observerObservationProjectionSchema.nullable(), lifecycle: z.literal('retired').optional() });
 const observerSourceParams = z.object({ companyId: z.uuid(), sourceId: z.uuid() });
 const observerDescription = 'Requires authenticated board, existing instance-administrator authority (including authoritative local_implicit), and company access under existing authorization semantics. No observer data is visible to native/nonadministrator actors. No-store, bounded external observations only; no native agent/run/cost/review mutation, providers or execution authority. Freshness is recomputed from source and server times. Recorded billing and remaining allowance stay unknown. Private enrollment/audit stays separate from company-readable activity.';
+const observerRosterSchema = z.object({ sourceId: z.uuid(), rosterRevision: z.number().int().nonnegative(), rosterDigest: z.string().regex(/^[a-f0-9]{64}$/), collectorEpoch: z.uuid(),
+  members: z.array(externalObserverRosterAgentSchema.extend({ externalAgentId: z.uuid(), lifecycle: z.enum(['included', 'retired']), retiredAt: z.number().nullable() })).max(1000) });
+registry.registerPath({ method: 'get', path: '/api/companies/{companyId}/org-observers/{sourceId}/roster', tags: ['agents'], summary: 'Read included and retired external identities under one source lock', description: observerDescription,
+  request: { params: observerSourceParams }, responses: { 200: r.ok(observerRosterSchema), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound } });
+registry.registerPath({ method: 'post', path: '/api/companies/{companyId}/org-observers/{sourceId}/roster/reconcile', tags: ['agents'], summary: 'CAS reconcile a complete included external roster',
+  description: observerDescription + ' Quiesce the old collector and drain or explicitly quarantine pending old-epoch requests before this operation. Maximum 100 included identities and 1000 lifetime identities. Every current identity must be included or explicitly retired. Role/provider retargeting is forbidden. Latest identical request replay is idempotent; stale revision or changed replay returns 409. Semantic no-op preserves revision and epoch. Applied changes rotate epoch, clear ALL included freshness and reset sequence, preserving UUIDs, attempt fences, counters and history. Retired identities are absent from graphs and ingestion; explicit detail is retained without an observation. No runtime or collector activation.',
+  request: { params: observerSourceParams, body: jsonBody(externalObserverRosterReconcileSchema) }, responses: { 200: r.ok(z.object({ applied: z.boolean(), replayed: z.boolean(), roster: observerRosterSchema })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict } });
 registry.registerPath({ method: 'post', path: '/api/companies/{companyId}/org-observers', tags: ['agents'], summary: 'Explicitly enroll an administrative external observer source', description: observerDescription,
   request: { params: z.object({ companyId: z.uuid() }), body: jsonBody(externalObserverEnrollmentSchema) },
   responses: { 201: r.ok(z.object({ source: observerSourceStatusSchema, enrollment: z.object({ sourceKey: z.string(), collectorEpoch: z.uuid(), agents: z.array(z.object({ agentKey: z.string(), externalAgentId: z.uuid() })) }) })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict } });

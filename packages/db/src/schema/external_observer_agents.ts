@@ -11,6 +11,7 @@ export const externalObserverAgents = pgTable('external_observer_agents', {
   id: uuid('id').primaryKey().defaultRandom(), companyId: uuid('company_id').notNull(), sourceId: uuid('source_id').notNull(),
   agentKey: text('agent_key').notNull(), displayName: text('display_name').notNull(), roleKind: text('role_kind').$type<ExternalObservation['roleKind']>().notNull(),
   providerKind: text('provider_kind').$type<ExternalObservation['providerKind']>().notNull(), reportsToExternalAgentId: uuid('reports_to_external_agent_id'),
+  retiredAt: timestamp('retired_at', { withTimezone: true }),
   latestObservation: jsonb('latest_observation').$type<ExternalObservation & { observerFence?: ObserverAttemptFence }>(), collectedAt: timestamp('collected_at', { withTimezone: true }), receivedAt: timestamp('received_at', { withTimezone: true }),
 }, t => ({ source: foreignKey({ columns: [t.companyId, t.sourceId], foreignColumns: [externalObserverSources.companyId, externalObserverSources.id] }).onDelete('cascade'),
   key: unique('external_observer_agents_source_key_uq').on(t.companyId, t.sourceId, t.agentKey),

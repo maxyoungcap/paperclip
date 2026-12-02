@@ -260,4 +260,168 @@ describeEmbeddedPostgres('external observer enrollment, persistence and privacy'
     expect(JSON.stringify(final.body)).not.toContain('observerFence');
   });
 
+  async function rosterFixture() {
+    const owner = await seedCompanyWithBoardAccess(ctx.db, 'Roster');
+    const api = app({ ...owner.actor, isInstanceAdmin: true });
+    const root = '/api/companies/' + owner.companyId + '/org-observers';
+    const declaration = input();
+    const created = await request(api).post(root).send(declaration);
+    expect(created.status).toBe(201);
+    const path = root + '/' + created.body.source.sourceId;
+    return { owner, api, declaration, enrolled: created.body, path,
+      change: (agents = declaration.agents, revision = 0, retireAgentKeys: string[] = []) =>
+        ({ schemaVersion: 1, requestId: randomUUID(), expectedRevision: revision, agents, retireAgentKeys }) };
+  }
+
+  it('roster metadata and reconcile enforce existing admin/company privacy before exposing identities', async () => {
+    const f = await rosterFixture();
+    const current = await request(f.api).get(f.path + '/roster');
+    expect(current.status).toBe(200);
+    expect(current.body).toMatchObject({ sourceId: f.enrolled.source.sourceId, rosterRevision: 0, collectorEpoch: f.enrolled.source.collectorEpoch });
+    expect(current.body.members).toHaveLength(2);
+    expect(current.body.members.map((a: any) => a.lifecycle)).toEqual(['included', 'included']);
+    for (const actor of [f.owner.actor, { type: 'agent', companyId: f.owner.companyId, agentId: randomUUID(), source: 'agent_key' },
+      { ...foreign.actor, isInstanceAdmin: true }]) {
+      expect((await request(app(actor)).get(f.path + '/roster')).status).toBe(403);
+      expect((await request(app(actor)).post(f.path + '/roster/reconcile').send(f.change())).status).toBe(403);
+    }
+  });
+
+  it('roster additions preserve IDs/history/counters and clear ALL included freshness while fencing old epochs', async () => {
+    const f = await rosterFixture(), value = batch(f.enrolled);
+    expect((await request(f.api).post(f.path + '/batches').send(value)).status).toBe(201);
+    const before = (await request(f.api).get(f.path + '/status')).body;
+    const changed = [...f.declaration.agents, { agentKey: 'second-worker', displayName: 'Rita the Reviewer', roleKind: 'reviewer', providerKind: 'codex', reportsToAgentKey: 'manager' }];
+    const events: unknown[] = [], off = subscribeCompanyLiveEvents(f.owner.companyId, event => events.push(event));
+    try {
+      const response = await request(f.api).post(f.path + '/roster/reconcile').send(f.change(changed as any));
+      expect(response.status).toBe(200);
+      expect(response.body).toMatchObject({ applied: true, replayed: false, roster: { rosterRevision: 1 } });
+      expect(response.body.roster.collectorEpoch).not.toBe(before.collectorEpoch);
+      const ids = new Map(response.body.roster.members.map((a: any) => [a.agentKey, a.externalAgentId]));
+      for (const old of f.enrolled.enrollment.agents) expect(ids.get(old.agentKey)).toBe(old.externalAgentId);
+      expect(response.body.roster.members).toHaveLength(3);
+      const detail = (await request(f.api).get(f.path)).body;
+      expect(detail.agents).toHaveLength(3);
+      expect(detail.agents.every((a: any) => a.observation === null)).toBe(true);
+      expect(detail.source).toMatchObject({ lastSequence: null, freshness: 'unknown', coverage: { complete: false, enrolledCount: 3, observedCount: 0 },
+        capacity: { acceptedBatches: before.capacity.acceptedBatches, acceptedBytes: before.capacity.acceptedBytes } });
+      expect((await ctx.db.select().from(externalObserverObservations).where(eq(externalObserverObservations.sourceId, f.enrolled.source.sourceId)))).toHaveLength(1);
+      expect((await request(f.api).post(f.path + '/batches').send(value)).status).toBe(409);
+      expect(events).toHaveLength(1);
+      expect(JSON.stringify(events)).not.toMatch(/observer|Rita|second-worker|sequence|roster/);
+      const logs = await ctx.db.select().from(activityLog).where(eq(activityLog.companyId, f.owner.companyId));
+      expect(logs).toHaveLength(1);
+      expect(JSON.stringify(logs)).not.toContain(f.enrolled.source.sourceId);
+    } finally { off(); }
+  });
+
+  it('roster no-op and latest request replay are idempotent while CAS admits only one parallel update', async () => {
+    const f = await rosterFixture(), noop = f.change();
+    const first = await request(f.api).post(f.path + '/roster/reconcile').send(noop);
+    expect(first.status).toBe(200);
+    expect(first.body).toMatchObject({ applied: false, replayed: false, roster: { rosterRevision: 0, collectorEpoch: f.enrolled.source.collectorEpoch } });
+    const replay = await request(f.api).post(f.path + '/roster/reconcile').send(noop);
+    expect(replay.body).toEqual({ ...first.body, replayed: true });
+    expect((await request(f.api).post(f.path + '/roster/reconcile').send({ ...noop, agents: [{ ...noop.agents[0], displayName: 'Different' }, noop.agents[1]] })).status).toBe(409);
+    const a = f.change([{ ...f.declaration.agents[0]!, displayName: 'Andy the Manager' }, f.declaration.agents[1]!] as any);
+    const b = f.change([{ ...f.declaration.agents[0]!, displayName: 'Mary the Manager Two' }, f.declaration.agents[1]!] as any);
+    const outcomes = await Promise.all([request(f.api).post(f.path + '/roster/reconcile').send(a), request(f.api).post(f.path + '/roster/reconcile').send(b)]);
+    expect(outcomes.map(r => r.status).sort()).toEqual([200, 409]);
+    expect((await request(f.api).get(f.path + '/roster')).body.rosterRevision).toBe(1);
+    expect((await request(f.api).post(f.path + '/roster/reconcile').send(noop)).status).toBe(409);
+  });
+
+  it('roster refuses omission, identity retargeting, malformed raw JSON and invalid graphs before writes', async () => {
+    const f = await rosterFixture(), endpoint = f.path + '/roster/reconcile';
+    const omission = f.change([f.declaration.agents[0]!] as any);
+    expect((await request(f.api).post(endpoint).send(omission)).status).toBe(409);
+    const retarget = f.change([{ ...f.declaration.agents[0]!, providerKind: 'zai' }, f.declaration.agents[1]!] as any);
+    expect((await request(f.api).post(endpoint).send(retarget)).status).toBe(409);
+    const valid = f.change();
+    for (const invalid of [{ ...valid, expectedRevision: '0' }, { ...valid, expectedRevision: null }, { ...valid, expectedRevision: Number.MAX_SAFE_INTEGER + 1 },
+      { ...valid, retireAgentKeys: ['worker', 'worker'] }, { ...valid, agents: [valid.agents[0], valid.agents[0]] },
+      { ...valid, agents: [{ ...valid.agents[0], reportsToAgentKey: 'worker' }, valid.agents[1]] },
+      { ...valid, collectorEpoch: randomUUID() }, { ...valid, agents: Array.from({ length: 101 }, (_, i) => ({ ...valid.agents[0], agentKey: `worker-${i}`, reportsToAgentKey: null })) },
+      { ...valid, retireAgentKeys: Array.from({ length: 1001 }, (_, i) => `old-${i}`) }]) expect((await request(f.api).post(endpoint).send(invalid)).status).toBe(400);
+    const raw = JSON.stringify(valid);
+    expect((await request(f.api).post(endpoint).type('json').send(raw.replace('"expectedRevision":0', '"expectedRevision":1,"expectedRevision":0'))).status).toBe(400);
+    expect((await request(f.api).post(endpoint).type('json').send(raw + '{}')).status).toBe(400);
+    expect((await request(f.api).get(f.path + '/roster')).body.rosterRevision).toBe(0);
+    expect((await ctx.db.select().from(externalObserverAgents).where(eq(externalObserverAgents.sourceId, f.enrolled.source.sourceId)))).toHaveLength(2);
+  });
+
+  it('roster explicit retirement/reactivation preserves UUID and terminal fence, and empty roster is honest', async () => {
+    const f = await rosterFixture(), terminal = batch(f.enrolled);
+    terminal.observations[1]!.state = 'returned'; terminal.observations[1]!.reasonCode = 'attempt_returned';
+    terminal.observations[1]!.evidence.terminal = { kind: 'success', at: terminal.collectedAt } as any;
+    expect((await request(f.api).post(f.path + '/batches').send(terminal)).status).toBe(201);
+    const workerId = f.enrolled.enrollment.agents.find((a: any) => a.agentKey === 'worker').externalAgentId;
+    const retired = await request(f.api).post(f.path + '/roster/reconcile').send(f.change([f.declaration.agents[0]!] as any, 0, ['worker']));
+    expect(retired.status).toBe(200);
+    expect(retired.body.roster.members.find((a: any) => a.agentKey === 'worker')).toMatchObject({ externalAgentId: workerId, lifecycle: 'retired' });
+    expect((await request(f.api).get(f.path)).body.agents).toHaveLength(1);
+    expect((await request(f.api).get(f.path + '/agents/' + workerId)).body.agent).toMatchObject({ lifecycle: 'retired', observation: null });
+    const reactivated = await request(f.api).post(f.path + '/roster/reconcile').send(f.change(f.declaration.agents, 1));
+    expect(reactivated.status).toBe(200);
+    expect(reactivated.body.roster.members.find((a: any) => a.agentKey === 'worker')).toMatchObject({ externalAgentId: workerId, lifecycle: 'included' });
+    const resurrect = structuredClone(terminal); resurrect.collectorEpoch = reactivated.body.roster.collectorEpoch; resurrect.sequence = 0;
+    resurrect.observations[1]!.state = 'working'; resurrect.observations[1]!.reasonCode = 'task_tool_verified'; resurrect.observations[1]!.evidence.terminal = null;
+    expect((await request(f.api).post(f.path + '/batches').send(resurrect)).status).toBe(409);
+    const empty = await request(f.api).post(f.path + '/roster/reconcile').send(f.change([], 2, ['manager', 'worker']));
+    expect(empty.status).toBe(200);
+    expect((await request(f.api).get(f.path)).body.agents).toEqual([]);
+    expect((await request(f.api).get(f.path + '/status')).body.coverage.enrolledCount).toBe(0);
+  });
+
+  it('roster graph reordering is a no-op after observations and explicit retired IDs cannot ingest in the new epoch', async () => {
+    const f = await rosterFixture(), original = batch(f.enrolled);
+    expect((await request(f.api).post(f.path + '/batches').send(original)).status).toBe(201);
+    const before = (await request(f.api).get(f.path)).body;
+    const noop = await request(f.api).post(f.path + '/roster/reconcile').send(f.change([...f.declaration.agents].reverse()));
+    expect(noop.status).toBe(200); expect(noop.body.applied).toBe(false);
+    const after = (await request(f.api).get(f.path)).body;
+    expect(after.source).toEqual(before.source);
+    expect(after.agents.map((a: any) => a.observation)).toEqual(before.agents.map((a: any) => a.observation));
+    const retired = await request(f.api).post(f.path + '/roster/reconcile').send(f.change([f.declaration.agents[0]!] as any, 0, ['worker']));
+    expect(retired.status).toBe(200);
+    const invalid = structuredClone(original); invalid.collectorEpoch = retired.body.roster.collectorEpoch;
+    invalid.coverage.enrolledCount = 1; invalid.coverage.observedCount = 1; invalid.observations = [invalid.observations[1]!];
+    expect((await request(f.api).post(f.path + '/batches').send(invalid)).status).toBe(400);
+    const valid = structuredClone(invalid); valid.observations = [original.observations[0]!];
+    expect((await request(f.api).post(f.path + '/batches').send(valid)).status).toBe(201);
+    expect((await request(f.api).get(f.path)).body.agents).toHaveLength(1);
+    expect((await request(f.api).get(f.path + '/roster')).body.members).toHaveLength(2);
+  });
+
+  it('roster and ingest source locks prevent a concurrent old generation from becoming fresh after reconcile', async () => {
+    const f = await rosterFixture();
+    const change = f.change([{ ...f.declaration.agents[0]!, displayName: 'Mary the Manager New' }, f.declaration.agents[1]!] as any);
+    const [reconciled, accepted] = await Promise.all([
+      request(f.api).post(f.path + '/roster/reconcile').send(change),
+      request(f.api).post(f.path + '/batches').send(batch(f.enrolled)),
+    ]);
+    expect(reconciled.status).toBe(200); expect([201, 409]).toContain(accepted.status);
+    const detail = (await request(f.api).get(f.path)).body;
+    expect(detail.source.collectorEpoch).toBe(reconciled.body.roster.collectorEpoch);
+    expect(detail.source.lastSequence).toBeNull();
+    expect(detail.agents.every((a: any) => a.observation === null)).toBe(true);
+    expect(detail.source.capacity.acceptedBatches).toBe(accepted.status === 201 ? 1 : 0);
+  });
+
+  it('roster lifetime capacity retains tombstones and explicit retired detail bypasses the included graph limit', async () => {
+    const f = await rosterFixture();
+    const history = Array.from({ length: 998 }, (_, index) => ({ id: randomUUID(), companyId: f.owner.companyId, sourceId: f.enrolled.source.sourceId,
+      agentKey: `retired-${index}`, displayName: `Retired worker ${index}`, roleKind: 'worker' as const, providerKind: 'codex' as const, retiredAt: new Date() }));
+    await ctx.db.insert(externalObserverAgents).values(history);
+    const candidate = [...f.declaration.agents, { agentKey: 'new-worker', displayName: 'New Worker', roleKind: 'worker', providerKind: 'codex', reportsToAgentKey: 'manager' }];
+    expect((await request(f.api).post(f.path + '/roster/reconcile').send(f.change(candidate as any))).status).toBe(409);
+    const detail = await request(f.api).get(f.path + '/agents/' + history[997]!.id);
+    expect(detail.status).toBe(200); expect(detail.body.agent).toMatchObject({ externalAgentId: history[997]!.id, lifecycle: 'retired', observation: null });
+    const roster = (await request(f.api).get(f.path + '/roster')).body;
+    expect(roster.members).toHaveLength(1000); expect(roster.rosterRevision).toBe(0);
+    expect(roster.collectorEpoch).toBe(f.enrolled.source.collectorEpoch);
+    expect((await request(f.api).get(f.path)).body.agents).toHaveLength(2);
+  });
+
 });

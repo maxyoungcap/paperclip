@@ -1830,3 +1830,24 @@ it("documents canonical saved-resource links in catalog team install responses",
   expect(schema.properties.resourceLinks.items.properties.kind.enum).toEqual(["agent", "project", "routine"]);
   expect(schema.properties.resourceLinks.items.required).toEqual(["kind", "id", "name", "href"]);
 });
+
+it('documents strict roster CAS, retired identity and replay without changing batch admission', () => {
+  const paths = buildOpenApiSpec().paths as any;
+  const base = '/api/companies/{companyId}/org-observers/{sourceId}';
+  const reconcile = paths[base + '/roster/reconcile'].post;
+  const input = reconcile.requestBody.content['application/json'].schema;
+  expect(input.additionalProperties).toBe(false);
+  expect(input.required).toEqual(expect.arrayContaining(['schemaVersion', 'requestId', 'expectedRevision', 'agents', 'retireAgentKeys']));
+  expect(input.properties.expectedRevision).toMatchObject({ type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
+  expect(input.properties.agents.type).toBe('array');
+  expect(reconcile.description).toContain('100 included identities and 1000 lifetime identities');
+  expect(input.properties.retireAgentKeys.type).toBe('array');
+  expect(reconcile.responses['409']).toBeDefined();
+  expect(reconcile.description).toContain('drain or explicitly quarantine');
+  expect(paths[base + '/roster'].get.responses['200'].content['application/json'].schema.properties.members.type).toBe('array');
+  const batch = paths[base + '/batches'].post.requestBody.content['application/json'].schema;
+  expect(batch.additionalProperties).toBe(false);
+  expect(batch.properties.rosterRevision).toBeUndefined();
+  const detail = paths[base + '/agents/{externalAgentId}'].get.responses['200'].content['application/json'].schema.properties.agent;
+  expect(detail.properties.lifecycle.enum).toEqual(['retired']);
+});
