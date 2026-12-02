@@ -191,7 +191,7 @@ export function filterOrgTree(nodes: OrgNode[], tab: FilterTab, builtInAgentIds:
 
 export type AgentsView = "list" | "org";
 
-export function Agents({ initialView = "list" }: { initialView?: AgentsView } = {}) {
+export function Agents({ initialView = "org" }: { initialView?: AgentsView } = {}) {
   const agentChatPins = useAgentChatPins();
   const [query, setQuery] = useState("");
   const chartActionsRef = useRef<OrgChartActions | null>(null);
@@ -450,14 +450,14 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
       effectiveView === "org" && "agents-org-surface h-full min-h-0",
     )}>
       <div className={effectiveView === "org" ? "agents-org-toolbar" : undefined}>
-        <AgentsToolbar orgActions={visibleOrg.length ? chartActions : undefined} orgControlsRef={setOrgControlsContainer} query={query} onQueryChange={setQuery} view={effectiveView} onViewChange={setView}
+        <AgentsToolbar orgActions={chartActions} orgControlsRef={setOrgControlsContainer} query={query} onQueryChange={setQuery} view={effectiveView} onViewChange={setView}
           hideViewToggle={forceListView} onNewAgent={openNewAgent}
           filters={<AgentRosterFilters {...rosterFilters} count={filtered.length} compact />} />
       </div>
 
       <div className={cn("min-h-0 space-y-4", effectiveView === "org" && "agents-org-content flex flex-1 flex-col")}>
 
-      {agents && agents.length === 0 && (
+      {agents && agents.length === 0 && effectiveView !== "org" && (
         <EmptyState
           icon={Bot}
           message="Create your first agent to get started."
@@ -495,15 +495,10 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
 
 
       {/* Org chart view */}
-      {effectiveView === "org" && visibleOrg.length > 0 && (
+      {effectiveView === "org" && orgTree !== undefined && (
         <OrgChart embedded actionsRef={chartActionsRef} controlsContainer={orgControlsContainer} orgTree={visibleOrg} agents={agents ?? []} matchingAgentIds={query.trim() || rosterFilters.activeCount ? matchingAgentIds : undefined} />
       )}
 
-      {effectiveView === "org" && orgTree && orgTree.length === 0 && (
-        <p className="text-sm text-muted-foreground text-center py-8">
-          No organizational hierarchy defined.
-        </p>
-      )}
       {configureState && selectedCompanyId && (
         <Suspense fallback={null}>
           <ConfigureBuiltInAgentModal

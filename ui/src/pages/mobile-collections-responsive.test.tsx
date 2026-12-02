@@ -431,7 +431,7 @@ describe("mobile collections, tables, popovers, and settings polish", () => {
       },
     ]);
 
-    renderWithClient(<Agents />);
+    renderWithClient(<Agents initialView="list" />);
     await vi.waitFor(() => {
       expect(container.querySelector('button[aria-label="Chat with Codie"]')).not.toBeNull();
     });
@@ -439,6 +439,15 @@ describe("mobile collections, tables, popovers, and settings polish", () => {
     const chatButton = container.querySelector<HTMLButtonElement>('button[aria-label="Chat with Codie"]');
     expect(chatButton).not.toBeNull();
     expect(chatButton!.className).toContain("pointer-coarse:opacity-100");
+  });
+
+  it("keeps chart camera controls available before any native agent exists", async () => {
+    mockState.isMobile = false;
+    mockState.pathname = "/agents/all";
+    mockAgentsList.mockResolvedValue([]);
+    renderWithClient(<Agents initialView="org" />);
+    await vi.waitFor(() => expect(container.querySelector('[aria-label="Fit chart to screen"]')).not.toBeNull());
+    expect(container.textContent).not.toContain("Create your first agent to get started.");
   });
 
   it("uses responsive 2-column step grid in GrokBotSetupContent and constrains ProfileSettings", async () => {

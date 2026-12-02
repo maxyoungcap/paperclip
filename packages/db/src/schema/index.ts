@@ -315,3 +315,7 @@ export {
 export { channels, channelAccessMembers } from "./channels.js";
 export { companySchemas } from "./company_schemas.js";
 export { boardEvents, scheduledBoardPosts, issueBatchIdempotencyKeys } from "./headless_board.js";
+export { taskReviewDecisions } from './task_review_decisions.js';
+export { externalObserverSources } from './external_observer_sources.js';
+export { externalObserverAgents } from './external_observer_agents.js';
+export { externalObserverObservations } from './external_observer_observations.js';

@@ -1239,14 +1239,29 @@ Task-list titles use the remaining row width before truncating. Empty recovery,
 external-status, and metadata slots do not reserve space. Archive reserves width only on the hovered or keyboard-focused row, with token-driven width and opacity transitions; populated details and
 trailing actions retain their existing layout.
 
-Org charts adapt team packing to the viewport using three fixed tiers: root leads with reports, all other leads with reports, and individual contributors. Leads use two portrait sizes; contributors keep a compact horizontal layout. Card tiers do not inflate to consume empty space. Small orgs (up to four agents) keep extra canvas padding and a 1× automatic zoom cap; Fit centers the result below the toolbar. Leadership cards use the badge treatment: a centered inset slot, name/role/status heading with a working star control, a large character centered in the remaining space, and a full-width divided footer. Tier 1 is 280×368px and tier 2 is 232×320px. Their characters fill the available area and follow the cursor; a dedicated eight-canvas pool bounds GPU work, and offscreen, reduced-motion, custom-avatar, and failed-render states retain static fallbacks. Other surfaces keep the single-hero animation budget. Main-lead names use 24px type, team-lead names use 19px, and their titles use 13px; card edge insets remain generous. Individual contributor names span the full card width; their characters sit at the bottom right, beside left-aligned role and model/effort details. Contributor details use 11px type with 14px leading, and each block wraps to at most two lines before truncating. The character sits 6px from the bottom and right inner edges, half the 12px text inset. Contributor cards request a fixed upward, slightly turned portrait from the existing avatar renderer, with high-resolution images for crisp zooming. Other avatar surfaces retain the default front view. Broad teams wrap into rows, while
-individual contributors reporting alongside leaders stay in their own column.
-Right-angle reporting lines use separate ports, horizontal tracks, and column lanes through the space between cards. The chart extends to the edges of the main collection area beneath a floating toolbar. Camera controls appear immediately before New Agent in chart view and fade in/out across view changes. Their space stays reserved in both views; no width or position transition accompanies the fade. Hidden controls are inert and removed from the accessibility tree. The main content keeps a stable scrollbar gutter in both views so toolbar alignment does not shift. Model labels
-omit provider prefixes; the harness icon provides that context with a 4px gap.
-Configured effort is subdued and sits below the model in leadership footers; contributor model/effort details remain inline with a shared two-line limit. Filtered-out cards and reporting lines with either endpoint filtered out fade to 12% opacity; all cards remain navigable.
-Unknown model or effort values leave no fallback text. Card geometry is
-defined in the CSS token layer and shared with hierarchy placement. Pan, zoom,
-and Fit remain available when a large organization needs closer inspection.
+Org charts are the primary Agents view. Use compact, fixed-size live work cards in
+a top-down reporting hierarchy: root leads, team leads, and contributors. Geometry
+lives in the CSS token layer and is shared with hierarchy placement. Cards lead
+with identity, role, a textual status, the linked active task, advisory availability,
+and recorded first-pass/return counts for the chosen period. Missing evidence is
+explicitly unknown. Use existing agent avatars and star controls; model/harness
+context remains available on the identity tooltip and full agent overview.
+
+Reporting lines describe reporting relationships only. Recorded assignment and
+handoff events belong in the selected agent's activity. Card selection opens a
+keyboard-accessible detail sheet with assignments, forecast basis, review history,
+task/run drill-down, coverage notes, and an overview link. Closing returns focus
+to the selected card; keyboard focus pans an offscreen card into view.
+
+Pan, zoom, Fit, search, filters and list view remain available. The initial camera
+keeps a readable zoom floor; Fit shows the whole organization. Small organizations
+retain their automatic zoom cap and extra padding. Live task/status/metric updates
+never refit the chart or replace the selected agent. Structural/viewport changes
+may refit it. Filters dim nonmatching cards and reporting lines, preserving layout
+and keyboard access. The summary above the chart shows availability/work/blocker
+counts and the review period, defaulting to seven days. Its measured height keeps
+cards clear of controls on narrow screens. Camera controls keep their reserved
+space beside New Agent, and the collection retains its stable scrollbar gutter.
 
 Task layering and its toggle are temporarily hidden on product surfaces, including the demo URL. When enabled for exploration, the chart-specific Tasks toggle overlays currently running task titles and muted
 dashed links to the agents executing them. A shared task appears once with one

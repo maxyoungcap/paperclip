@@ -168,6 +168,7 @@ export function AgentBasicsDialog({
       }
       cache.setQueryData(queryKeys.agents.detail(agent.id), agent);
       void cache.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
+      void cache.invalidateQueries({ queryKey: queryKeys.org(companyId) });
       if (!active.current) return;
       if (step === "name") setStep("adapter");
       else onContinue({ name: agent.name, adapterType: nextAdapter, runnerProvider: nextProvider,

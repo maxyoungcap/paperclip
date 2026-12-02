@@ -5822,17 +5822,17 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
 /* Compact hierarchy: leadership leads, report groups wrap to the viewport. */
 :root {
   --org-leader-width: 280px;
-  --org-leader-height: 368px;
-  --org-manager-width: 232px;
-  --org-manager-height: 320px;
-  --org-member-width: 192px;
-  --org-member-height: 116px;
+  --org-leader-height: 200px;
+  --org-manager-width: 264px;
+  --org-manager-height: 192px;
+  --org-member-width: 248px;
+  --org-member-height: 184px;
   --org-member-character-width: 64px;
   --org-member-detail-size: 11px;
   --org-member-detail-leading: 14px;
   --org-member-inset: calc(var(--spacing) * 3);
-  --org-gap: 32px;
-  --org-level-gap: 72px;
+  --org-gap: 24px;
+  --org-level-gap: 40px;
   --org-padding: 48px;
   --org-sparse-padding: 80px;
   --org-fit-zoom-max: 1.25;
@@ -5956,3 +5956,17 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
 }
 .routine-table { min-width: max-content; }
 .routine-table-grid { display: grid; align-items: center; gap: calc(var(--spacing) * 3); }
+
+/* Live work cards use existing semantic tokens and stable, fixed geometry. */
+:root { --org-live-card-height: 256px; --org-live-summary-height: 100px; --org-live-initial-zoom-min: 0.75; }
+.org-chart-agent-card.org-live-agent-card { display: flex; flex-direction: column; gap: var(--spacing); padding: calc(var(--spacing) * 3); background: var(--card); border-radius: var(--radius-lg); }
+.org-live-summary { z-index: calc(var(--org-toolbar-layer) - 1); min-height: var(--org-live-summary-height); }
+.org-live-status[data-status="working"] { color: var(--status-agent-running); }
+.org-live-status[data-status="blocked"] { color: var(--status-task-blocked); }
+.org-live-status[data-status="paused"], .org-live-status[data-status="error"] { color: var(--destructive); }
+
+@media (max-width: 767px) { :root { --org-live-summary-height: 164px; } }
+
+/* Same fixed dimensions feed chart geometry and the live card; long facts stay bounded. */
+.org-live-agent-card .org-operation-line { min-width: 0; flex-shrink: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-xs); line-height: var(--text-xs--line-height); }
+.org-live-agent-card .org-operation-tasks { min-width: 0; margin-top: auto; }

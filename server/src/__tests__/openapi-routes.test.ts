@@ -22,6 +22,8 @@ const apiPrefixes: Record<string, string> = {
   "activity.ts": "/api",
   "adapters.ts": "/api",
   "agents.ts": "/api",
+  "org-chart.ts": "/api",
+  "external-observers.ts": "/api",
   "agent-project-access.ts": "/api",
   "agent-permission-grants.ts": "/api",
   "agent-interaction-permissions.ts": "/api",
@@ -363,6 +365,35 @@ function loadSpecRoutes() {
 }
 
 describe("openapi routes", () => {
+  it("documents org chart periods, scoped detail filters and auditable review outcomes", () => {
+    const paths = buildOpenApiSpec().paths;
+    const chart = paths["/api/companies/{companyId}/org-live"]?.get;
+    const detail = paths["/api/companies/{companyId}/org-live/{agentId}"]?.get;
+    const review = paths["/api/companies/{companyId}/org-live/reviews/{taskId}"]?.post;
+    expect(chart).toBeDefined();
+    expect(detail).toBeDefined();
+    expect(review).toBeDefined();
+    for (const operation of [chart, detail]) {
+      expect(operation.parameters.find((p: any) => p.name === "days").schema).toMatchObject({ enum: ["1", "7", "30"] });
+      expect(operation.description).toContain("defaults to 7 days");
+      expect(operation.parameters.find((p: any) => p.name === "days").required).toBe(false);
+      expect(operation.description).toContain("company_scope:read");
+      expect(operation.responses).toHaveProperty("403");
+    }
+    const card = chart.responses[200].content['application/json'].schema.properties.agents.items;
+    expect(card.required ?? []).not.toContain('operations');
+    expect(card.properties.operations.properties.billing.properties.kind.enum).toContain('subscription_overage');
+    expect(card.properties.operations.properties.allowance.properties.state.enum).toContain('unknown');
+    expect(card.properties.operations.properties.currentTasks.type).toBe('array');
+    expect(detail.parameters.find((p: any) => p.name === "taskType").schema.maxLength).toBe(128);
+    expect(review.requestBody.content["application/json"].schema).toMatchObject({
+      additionalProperties: false, required: ["runId", "outcome"],
+      properties: { outcome: { enum: ["accepted", "changes_requested"] } },
+    });
+    expect(review.description).toContain("issue:mutate");
+    expect(review.description).toContain("does not change task state");
+    for (const status of ["200", "201", "400", "401", "403", "404", "409", "422"]) expect(review.responses).toHaveProperty(status);
+  });
   it("describes cached link results with the lookup shape and shared batch bound", () => {
     const paths = buildOpenApiSpec().paths;
     const batch = paths["/api/companies/{companyId}/link-previews/cached"].get;
@@ -1798,4 +1829,25 @@ it("documents canonical saved-resource links in catalog team install responses",
   expect(schema.required).toContain("resourceLinks");
   expect(schema.properties.resourceLinks.items.properties.kind.enum).toEqual(["agent", "project", "routine"]);
   expect(schema.properties.resourceLinks.items.required).toEqual(["kind", "id", "name", "href"]);
+});
+
+it('documents strict roster CAS, retired identity and replay without changing batch admission', () => {
+  const paths = buildOpenApiSpec().paths as any;
+  const base = '/api/companies/{companyId}/org-observers/{sourceId}';
+  const reconcile = paths[base + '/roster/reconcile'].post;
+  const input = reconcile.requestBody.content['application/json'].schema;
+  expect(input.additionalProperties).toBe(false);
+  expect(input.required).toEqual(expect.arrayContaining(['schemaVersion', 'requestId', 'expectedRevision', 'agents', 'retireAgentKeys']));
+  expect(input.properties.expectedRevision).toMatchObject({ type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
+  expect(input.properties.agents.type).toBe('array');
+  expect(reconcile.description).toContain('100 included identities and 1000 lifetime identities');
+  expect(input.properties.retireAgentKeys.type).toBe('array');
+  expect(reconcile.responses['409']).toBeDefined();
+  expect(reconcile.description).toContain('drain or explicitly quarantine');
+  expect(paths[base + '/roster'].get.responses['200'].content['application/json'].schema.properties.members.type).toBe('array');
+  const batch = paths[base + '/batches'].post.requestBody.content['application/json'].schema;
+  expect(batch.additionalProperties).toBe(false);
+  expect(batch.properties.rosterRevision).toBeUndefined();
+  const detail = paths[base + '/agents/{externalAgentId}'].get.responses['200'].content['application/json'].schema.properties.agent;
+  expect(detail.properties.lifecycle.enum).toEqual(['retired']);
 });

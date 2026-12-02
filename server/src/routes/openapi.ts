@@ -1,7 +1,10 @@
+import { externalObservationSchema, externalObservationBatchSchema, externalAssignmentSchema, externalObserverRosterAgentSchema, externalObserverRosterReconcileSchema } from '@paperclipai/shared';
+import { externalObserverEnrollmentSchema } from '../services/external-observers/validation.js';
 import { createAgentSetupProgressSchema, setAgentSetupChecklistSchema, updateAgentSetupItemSchema, finishAgentSetupSchema } from "@paperclipai/shared";
 import { catalogTeamInstallSchema, catalogTeamPreviewSchema, updateWorkspacePreferenceSchema, issueDocumentBatchQuerySchema } from "@paperclipai/shared";
 import { MUSE_ASSET_VERSION, museStopBoundarySchema, museDetectorCleanupAttestationSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@paperclipai/shared";
 import { slackTestMessageSchema, slackTestMessageResultSchema, slackManagerAuthorizationSchema, slackSetupOptionsSchema, slackManagedProvisionSchema, slackManagedResultSchema, slackRegistrationSchema, slackSetupActionSchema, slackInstallAuthorizationSchema, slackRegistrationStateSchema, slackAppConfigurationSchema, slackAvatarStateSchema, slackAccountStateSchema } from "@paperclipai/shared";
+import { recordOrgReviewSchema } from "@paperclipai/shared";
 import { experimentalApiMetadata } from "./experimental-api-metadata.js";
 import { LINK_PREVIEW_BATCH_LIMIT, ATTENTION_SOURCE_KINDS } from "@paperclipai/shared";
 import { agentCaseHandoffSchema, caseWorkflowDocumentTextSchema, doneCaseHandoffSchema, createWorkflowSchema, updateWorkflowSchema, listWorkflowsSchema, readWorkflowQuerySchema } from "@paperclipai/shared";
@@ -8255,6 +8258,118 @@ registry.registerPath({
     422: r.unprocessable,
   },
 });
+
+const orgAssignmentSchema = z.object({
+  runId: z.string().nullable(), taskId: z.string().nullable(), identifier: z.string().nullable(),
+  title: z.string(), taskType: z.string().nullable(), status: z.string(),
+  startedAt: z.number().nullable(), finishedAt: z.number().nullable(), blocker: z.string().nullable(), canReview: z.boolean(),
+});
+const orgAvailabilitySchema = z.object({
+  kind: z.enum(["now", "range", "unknown", "blocked", "paused"]), reason: z.string().nullable(),
+  evaluatedAt: z.number(), earliestAt: z.number().nullable(), latestAt: z.number().nullable(),
+  sampleCount: z.number(), basis: z.string(),
+});
+const orgFirstPassSchema = z.object({ accepted: z.number(), reviewed: z.number(), rate: z.number() }).nullable();
+const orgOperationsSchema = z.object({
+  billing: z.object({
+    kind: z.enum(['metered_api', 'subscription_included', 'subscription_overage', 'credits', 'fixed', 'mixed', 'unknown']),
+    basis: z.enum(['recorded_run', 'unavailable']), observedAt: z.number().nullable(),
+  }),
+  allowance: z.object({
+    state: z.enum(['reported', 'stale', 'unknown', 'unsupported']), remainingLabel: z.string().nullable(),
+    remainingPercent: z.number().nullable(), resetsAt: z.number().nullable(), observedAt: z.number().nullable(),
+    reason: z.string().nullable(), shared: z.boolean().nullable(),
+  }),
+  idleReason: z.string().nullable(), currentTasks: z.array(orgAssignmentSchema),
+});
+const orgLiveAgentSchema = z.object({
+  agentId: z.string(), status: z.enum(["available", "working", "blocked", "paused", "error", "unknown"]),
+  capacity: z.number().nullable(), activeCount: z.number(), queuedCount: z.number(),
+  activeTasks: z.array(orgAssignmentSchema), availability: orgAvailabilitySchema,
+  quality: z.object({ firstPass: orgFirstPassSchema, reworkCount: z.number().nullable() }).optional(),
+  operations: orgOperationsSchema.optional(),
+});
+const orgReviewSchema = z.object({
+  id: z.string(), taskId: z.string(), runId: z.string(), submitterAgentId: z.string(), reviewerId: z.string(),
+  outcome: z.enum(["accepted", "changes_requested"]), submittedAt: z.number(), decidedAt: z.number(),
+  source: z.enum(["recorded", "native"]), submitterName: z.string().optional(), reviewerName: z.string().optional(),
+});
+const orgDetailSchema = z.object({
+  agent: orgLiveAgentSchema, period: z.object({ start: z.number(), end: z.number() }),
+  metrics: z.object({
+    observedActiveMs: z.number(), eligibleMs: z.number().nullable(), utilization: z.number().nullable(),
+    firstPass: orgFirstPassSchema, reworkCount: z.number().nullable(), reworkMs: z.number().nullable(),
+    reworkCoverage: z.enum(["recorded", "incomplete", "unknown"]), technicalRetries: z.number(),
+    tasks: z.array(z.object({ taskId: z.string(), activeMs: z.number(), reworkMs: z.number(), runIds: z.array(z.string()), reviewIds: z.array(z.string()) })),
+  }),
+  assignments: z.array(orgAssignmentSchema), reviews: z.array(orgReviewSchema),
+  timeline: z.array(z.object({ id: z.string(), at: z.number(), label: z.string(), taskId: z.string().nullable(), runId: z.string().nullable(), runAgentId: z.string().nullable() })),
+  taskTypes: z.array(z.string()), coverage: z.array(z.string()),
+});
+const orgRecordedReviewSchema = z.object({
+  id: z.uuid(), companyId: z.uuid(), issueId: z.uuid(), runId: z.uuid(), submitterAgentId: z.uuid(),
+  reviewerType: z.string(), reviewerId: z.string(), outcome: z.enum(["accepted", "changes_requested"]),
+  submittedAt: z.string().datetime(), decidedAt: z.string().datetime(),
+});
+const orgPeriodSchema = z.enum(["1", "7", "30"]).default("7");
+registry.registerPath({
+  method: "get", path: "/api/companies/{companyId}/org-live", tags: ["agents"],
+  summary: "Read live organization availability and review evidence",
+  description: "Reporting period defaults to 7 days. Requires company access and company_scope:read. Task privacy, project boundaries and run-read permissions apply. Responses use Cache-Control: no-store. Active time is observed execution, not a utilization percentage; coverage explains missing evidence and bounded history. Optional operations include board-readable recorded billing, visible current tasks and safe activity explanations. Provider allowance remains unknown without a passive observation; this read never refreshes provider quota. Operation observation/reset times are epoch milliseconds.",
+  request: { params: z.object({ companyId: z.uuid() }), query: z.object({ days: orgPeriodSchema }) },
+  responses: { 200: r.ok(z.object({ evaluatedAt: z.number(), agents: z.array(orgLiveAgentSchema), coverage: z.array(z.string()) })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+registry.registerPath({
+  method: "get", path: "/api/companies/{companyId}/org-live/{agentId}", tags: ["agents"],
+  summary: "Read an agent's scoped activity, availability and review history",
+  description: "Reporting period defaults to 7 days. Requires company access and company_scope:read. Task privacy, project boundaries and run-read permissions apply. Unknown or inaccessible agents return 404. taskType filters metrics and review cohorts; the audit timeline remains unfiltered. Responses use Cache-Control: no-store; coverage explains missing evidence.",
+  request: { params: z.object({ companyId: z.uuid(), agentId: z.uuid() }), query: z.object({ days: orgPeriodSchema, taskType: z.string().max(128).optional() }) },
+  responses: { 200: r.ok(orgDetailSchema), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+registry.registerPath({
+  method: "post", path: "/api/companies/{companyId}/org-live/reviews/{taskId}", tags: ["agents"],
+  summary: "Record an auditable review decision for a successful task-linked run",
+  description: "Requires company access, task visibility and issue:mutate. Records review evidence and activity; does not change task state, assignment or execution. Only completed successful runs belonging to this task are eligible (422 otherwise). Identical repeats return 200; a new decision returns 201. A conflicting outcome or existing applicable native completion review returns 409. Missing or inaccessible task/run evidence returns 404.",
+  request: { params: z.object({ companyId: z.string(), taskId: z.uuid() }), body: jsonBody(recordOrgReviewSchema) },
+  responses: { 200: r.ok(orgRecordedReviewSchema), 201: r.ok(orgRecordedReviewSchema), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
+});
+
+// Administrative external observations are a separate namespace, never native agents or runs.
+const observerSourceStatusSchema = z.object({
+  origin: z.literal('external_observation'), sourceId: z.uuid(), companyId: z.uuid(), displayName: z.string(), collectorEpoch: z.uuid(),
+  lastSequence: z.number().int().nullable(), collectedAt: z.number().nullable(), receivedAt: z.number().nullable(), freshness: z.enum(['fresh', 'stale', 'unknown']),
+  coverage: z.object({ complete: z.boolean(), enrolledCount: z.number().int(), observedCount: z.number().int() }), retentionDays: z.literal(7),
+  capacity: z.object({ state: z.enum(['available', 'full']), batchLimit: z.number(), byteLimit: z.number(), acceptedBatches: z.number(), acceptedBytes: z.number() }),
+});
+const observerObservationProjectionSchema = externalObservationSchema.extend({ reportedState: externalObservationSchema.shape.state,
+  freshness: z.enum(['fresh', 'stale', 'unknown']), collectedAt: z.number(), receivedAt: z.number(),
+  assignments: z.array(externalAssignmentSchema.extend({ url: z.url() })),
+});
+const observerAgentProjectionSchema = z.object({ origin: z.literal('external_observation'), externalAgentId: z.uuid(), sourceId: z.uuid(), displayName: z.string(),
+  roleKind: externalObservationSchema.shape.roleKind, providerKind: externalObservationSchema.shape.providerKind,
+  reportsToExternalAgentId: z.uuid().nullable(), observation: observerObservationProjectionSchema.nullable(), lifecycle: z.literal('retired').optional() });
+const observerSourceParams = z.object({ companyId: z.uuid(), sourceId: z.uuid() });
+const observerDescription = 'Requires authenticated board, existing instance-administrator authority (including authoritative local_implicit), and company access under existing authorization semantics. No observer data is visible to native/nonadministrator actors. No-store, bounded external observations only; no native agent/run/cost/review mutation, providers or execution authority. Freshness is recomputed from source and server times. Recorded billing and remaining allowance stay unknown. Private enrollment/audit stays separate from company-readable activity.';
+const observerRosterSchema = z.object({ sourceId: z.uuid(), rosterRevision: z.number().int().nonnegative(), rosterDigest: z.string().regex(/^[a-f0-9]{64}$/), collectorEpoch: z.uuid(),
+  members: z.array(externalObserverRosterAgentSchema.extend({ externalAgentId: z.uuid(), lifecycle: z.enum(['included', 'retired']), retiredAt: z.number().nullable() })).max(1000) });
+registry.registerPath({ method: 'get', path: '/api/companies/{companyId}/org-observers/{sourceId}/roster', tags: ['agents'], summary: 'Read included and retired external identities under one source lock', description: observerDescription,
+  request: { params: observerSourceParams }, responses: { 200: r.ok(observerRosterSchema), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound } });
+registry.registerPath({ method: 'post', path: '/api/companies/{companyId}/org-observers/{sourceId}/roster/reconcile', tags: ['agents'], summary: 'CAS reconcile a complete included external roster',
+  description: observerDescription + ' Quiesce the old collector and drain or explicitly quarantine pending old-epoch requests before this operation. Maximum 100 included identities and 1000 lifetime identities. Every current identity must be included or explicitly retired. Role/provider retargeting is forbidden. Latest identical request replay is idempotent; stale revision or changed replay returns 409. Semantic no-op preserves revision and epoch. Applied changes rotate epoch, clear ALL included freshness and reset sequence, preserving UUIDs, attempt fences, counters and history. Retired identities are absent from graphs and ingestion; explicit detail is retained without an observation. No runtime or collector activation.',
+  request: { params: observerSourceParams, body: jsonBody(externalObserverRosterReconcileSchema) }, responses: { 200: r.ok(z.object({ applied: z.boolean(), replayed: z.boolean(), roster: observerRosterSchema })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict } });
+registry.registerPath({ method: 'post', path: '/api/companies/{companyId}/org-observers', tags: ['agents'], summary: 'Explicitly enroll an administrative external observer source', description: observerDescription,
+  request: { params: z.object({ companyId: z.uuid() }), body: jsonBody(externalObserverEnrollmentSchema) },
+  responses: { 201: r.ok(z.object({ source: observerSourceStatusSchema, enrollment: z.object({ sourceKey: z.string(), collectorEpoch: z.uuid(), agents: z.array(z.object({ agentKey: z.string(), externalAgentId: z.uuid() })) }) })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict } });
+registry.registerPath({ method: 'get', path: '/api/companies/{companyId}/org-observers', tags: ['agents'], summary: 'List at most twenty enrolled external sources', description: observerDescription,
+  request: { params: z.object({ companyId: z.uuid() }) }, responses: { 200: r.ok(z.object({ sources: z.array(observerSourceStatusSchema).max(20) })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden } });
+registry.registerPath({ method: 'get', path: '/api/companies/{companyId}/org-observers/{sourceId}/status', tags: ['agents'], summary: 'Read active collector epoch and sequence resume status', description: observerDescription,
+  request: { params: observerSourceParams }, responses: { 200: r.ok(observerSourceStatusSchema), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound } });
+registry.registerPath({ method: 'get', path: '/api/companies/{companyId}/org-observers/{sourceId}', tags: ['agents'], summary: 'Read at most one hundred enrolled external observation nodes', description: observerDescription,
+  request: { params: observerSourceParams }, responses: { 200: r.ok(z.object({ source: observerSourceStatusSchema, agents: z.array(observerAgentProjectionSchema).max(100) })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound } });
+registry.registerPath({ method: 'get', path: '/api/companies/{companyId}/org-observers/{sourceId}/agents/{externalAgentId}', tags: ['agents'], summary: 'Read a scoped external observation detail without native actions', description: observerDescription,
+  request: { params: observerSourceParams.extend({ externalAgentId: z.uuid() }) }, responses: { 200: r.ok(z.object({ source: observerSourceStatusSchema, agent: observerAgentProjectionSchema })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound } });
+registry.registerPath({ method: 'post', path: '/api/companies/{companyId}/org-observers/{sourceId}/batches', tags: ['agents'], summary: 'Accept a strictly bounded epoch/sequence external observation batch', description: observerDescription + ' Exact digest replay is idempotent; changed replay, wrong epoch, older sequence or finite storage capacity returns409 without advancing latest. Maximum256KiB/100nodes. Stored observations have7day eligibility; no pruning job.',
+  request: { params: observerSourceParams, body: jsonBody(externalObservationBatchSchema) }, responses: { 200: r.ok(z.object({ accepted: z.literal(true), replayed: z.literal(true), source: observerSourceStatusSchema })), 201: r.ok(z.object({ accepted: z.literal(true), replayed: z.literal(false), source: observerSourceStatusSchema })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 413: r.payloadTooLarge } });
 
 // ─── Heartbeat runs ──────────────────────────────────────────────────────────
 

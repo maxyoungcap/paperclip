@@ -1,0 +1,6 @@
+-- paperclip:migration-compat online_compatible: nullable metadata and a constant-default revision preserve old readers/writers; the transactional replacement CHECK only relaxes enrolled_count from 1..100 to 0..100 and keeps all counter/sequence predicates unchanged, so every previous-release write remains valid. No unique key, foreign key or cascade is dropped.
+ALTER TABLE "external_observer_sources" DROP CONSTRAINT "external_observer_sources_counts_check";--> statement-breakpoint
+ALTER TABLE "external_observer_agents" ADD COLUMN "retired_at" timestamp with time zone;--> statement-breakpoint
+ALTER TABLE "external_observer_sources" ADD COLUMN "roster_revision" integer DEFAULT 0 NOT NULL;--> statement-breakpoint
+ALTER TABLE "external_observer_sources" ADD COLUMN "roster_receipt" jsonb;--> statement-breakpoint
+ALTER TABLE "external_observer_sources" ADD CONSTRAINT "external_observer_sources_counts_check" CHECK ("external_observer_sources"."enrolled_count" between 0 and 100 and "external_observer_sources"."accepted_batches" >= 0 and "external_observer_sources"."accepted_bytes" >= 0 and "external_observer_sources"."last_sequence" >= -1);
