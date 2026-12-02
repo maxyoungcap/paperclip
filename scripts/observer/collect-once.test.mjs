@@ -218,3 +218,45 @@ test('readback accepts a legitimate aging downgrade without changing submitted e
  const out=await collect(f.config,f.deps);assert.equal(out.readback,'verified');assert.equal(f.stored.observations[1].state,'working');
  assert.equal(f.stored.observations[1].reasonCode,'task_tool_verified');
 });
+
+async function managerTailFixture(t){
+ const f=await fixture(t),{readOfflineSnapshot}=await import('./offline-snapshot-reader.ts'),a=f.profile.agents[0],path=a.approvedAttemptPaths[0];
+ const originalReceipt=await fs.readFile(join(f.root,path.workerReceiptPath),'utf8'),originalLog=await fs.readFile(join(f.root,path.logPath),'utf8');
+ await fs.mkdir(join(f.root,'managers/runtime'),{recursive:true});
+ path.receiptSource='manager-receipt';path.receiptPath='managers/runtime/receipt.json';path.logPath='managers/runtime/manager.jsonl';delete path.workerReceiptPath;
+ const receiptPath=join(f.root,path.receiptPath),logPath=join(f.root,path.logPath),receipt=JSON.parse(originalReceipt);
+ receipt.log=logPath;
+ Object.assign(receipt,{startedUTC:stamp(launch-1000),resumedUTC:stamp(launch),resumed_session:session});await fs.writeFile(receiptPath,JSON.stringify(receipt));await fs.utimes(receiptPath,new Date(now-1000),new Date(now-1000));
+ await fs.writeFile(logPath,'x'.repeat(9*1024*1024)+'\n'+originalLog+'\n');await fs.utimes(logPath,new Date(now-1000),new Date(now-1000));
+ await fs.mkdir(join(f.root,'control'));await fs.writeFile(join(f.root,'control/workers.json'),JSON.stringify([f.receipts[1].receipt.value]));
+ await fs.utimes(join(f.root,'control/workers.json'),new Date(now-1000),new Date(now-1000));
+ await fs.utimes(join(f.root,'workers/worker/receipt.json'),new Date(now-1000),new Date(now-1000));
+ f.config.profileJSON=JSON.stringify(f.profile);f.config.binding.profileDigest=sha(f.config.profileJSON);
+ const pin=async relative=>{const s=await fs.lstat(join(f.root,relative));return{path:relative,device:String(s.dev),inode:String(s.ino)}};
+ const anchor={externalAgentId:manager,lane:'manager',pid:123,launchAt:launch,sessionId:session,receipt:await pin(path.receiptPath),log:await pin(path.logPath)};
+ f.config.managerTailAnchors=[anchor];
+ f.deps.readSnapshot=async()=>(await readOfflineSnapshot({profileJSON:f.config.profileJSON,profileDigest:f.config.binding.profileDigest,enrollment:f.config.enrollment,now,managerTailAnchors:f.config.managerTailAnchors})).snapshot;
+ // Fixed fixture runner proves a fully qualified process cannot turn prefix loss into Working.
+ const cwd=join(f.root,'managers/runtime');f.config.processApprovals=[{externalAgentId:manager,lane:'manager',approvedAccountingName:'claude.exe',executable:{path:'/approved/claude.exe',device:'1',inode:'10'},marker:{kind:'cwd',path:cwd,device:'1',inode:'11'},log:{fd:1,path:logPath,device:'1',inode:'12'}}];
+ f.deps.processRunner=async(exe,args)=>{assert.equal(args.includes('123'),true);if(exe==='/bin/ps')return{exitCode:0,stdout:Buffer.from('123 Tue Dec  1 20:59:50 2026 claude.exe\n')};const file=(fd,type,p,i)=>`f${fd}\0t${type}\0D0x1\0i${i}\0n${p}\0\n`;return{exitCode:0,stdout:Buffer.from(`p123\0\n${file('txt','REG','/approved/claude.exe',10)}${file('cwd','DIR',cwd,11)}${file('1','REG',logPath,12)}`)}};
+ return{...f,anchor};
+}
+test('actual pinned-window reader loader/core/coordinator join persists fake ACK but never promotes prefix loss to Working',async t=>{
+ const f=await managerTailFixture(t),out=await collect(f.config,f.deps);
+ assert.equal(out.kind,'ACKNOWLEDGED_DURABLE',JSON.stringify(out));assert.equal(out.readback,'verified');assert.equal(out.observedCount,2);
+ const batch=JSON.parse(f.calls.find(c=>c.method==='POST').body),m=batch.observations.find(n=>n.externalAgentId===manager);
+ assert.equal(m.state,'unknown');assert.equal(m.reasonCode,'evidence_incomplete');assert.equal(m.evidence.coverage,'incomplete');assert.equal(m.evidence.processIdentityMatched,true);assert.equal(m.evidence.sessionBound,true);assert.equal(m.evidence.sourceObservedAt,now-2000);
+ assert.deepEqual(batch.coverage,{complete:false,enrolledCount:2,observedCount:2});assert.equal(f.calls.filter(c=>c.method==='POST').length,1);assert.doesNotMatch(JSON.stringify(out),/SECRET|worker.jsonl|receipt.json/);
+});
+test('optional tail anchor getter/malformed/unknown/duplicate/worker bindings refuse before fake transport or ledger writes',async t=>{
+ for(const mode of ['getter','malformed','unknown','duplicate','worker','arrayGetter']){
+  const f=await managerTailFixture(t);let getters=0;
+  if(mode==='getter')Object.defineProperty(f.config,'managerTailAnchors',{get(){getters++;return[f.anchor]}});
+  if(mode==='malformed')f.config.managerTailAnchors=[{...f.anchor,pid:'123'}];
+  if(mode==='unknown')f.config.managerTailAnchors=[{...f.anchor,externalAgentId:epoch}];
+  if(mode==='duplicate')f.config.managerTailAnchors=[f.anchor,f.anchor];
+  if(mode==='worker')f.config.managerTailAnchors=[{...f.anchor,externalAgentId:worker,lane:'worker'}];
+  if(mode==='arrayGetter'){const list=[];Object.defineProperty(list,'0',{get(){getters++;return f.anchor},enumerable:true});f.config.managerTailAnchors=list;}
+  const out=await collect(f.config,f.deps);assert.equal(out.kind,'PREPARATION_REFUSED',mode);assert.equal(getters,0,mode);assert.equal(f.calls.length,0,mode);assert.deepEqual(await fs.readdir(f.directory),[],mode);
+ }
+});

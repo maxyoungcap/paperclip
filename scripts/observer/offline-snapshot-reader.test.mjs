@@ -126,3 +126,56 @@ test('oversized line after latest init leaves session unbound, while a later val
  await save(large+'\n'+events().map(JSON.stringify).join('\n')+'\n');
  out=await read(f);assert.equal(out.snapshot.metadata.find(r=>r.lane==='code').sessionId,sid);assert.equal(out.diagnostics.some(d=>d.externalAgentId===worker&&d.code==='STREAM_INCOMPLETE'),false);
 });
+
+const tailAnchor=async f=>{const pin=async path=>{const s=await fs.lstat(join(f.root,path));return{path,device:String(s.dev),inode:String(s.ino)}};return{externalAgentId:manager,lane:'runtime-manager',pid:100,launchAt:launch,sessionId:sid,receipt:await pin('managers/runtime/receipt.json'),log:await pin('managers/runtime/manager.jsonl')}};
+async function tailFixture(t,suffix){const f=await fixture(t),path=join(f.root,'managers/runtime/manager.jsonl');await fs.writeFile(path,'x'.repeat(9*1024*1024)+'\n'+suffix);await fs.utimes(path,new Date(now-1000),new Date(now-1000));return f;}
+const tailText=()=>events().slice(0,3).map(JSON.stringify).join('\n')+'\n';
+test('pinned manager suffix proves current init with bounded positional bytes and event clock, never whole-file freshness',async t=>{
+ const f=await tailFixture(t,tailText()),anchor=await tailAnchor(f);let bytes=0;
+ const io={...fs,open:async(p,...args)=>{const h=await fs.open(p,...args);if(p!==join(f.root,anchor.log.path))return h;return{stat:()=>h.stat(),close:()=>h.close(),read:async(...args)=>{const r=await h.read(...args);bytes+=r.bytesRead;return r;}}}};
+ assert.equal(typeof reader.readPinnedManagerWindow,'function');
+ const out=await reader.readPinnedManagerWindow({root:f.root,now,anchor},io);
+ assert.equal(bytes<=8*1024*1024,true);assert.equal(out.prefixOmitted,true);assert.equal(out.sourceObservedAt,now-2000);assert.ok(out.text.startsWith('{'));assert.ok(out.fileBytes>8*1024*1024);
+ const loaded=await reader.readOfflineSnapshot({...f.config(),managerTailAnchors:[anchor]});
+ const m=loaded.snapshot.metadata.find(x=>x.lane==='runtime-manager');assert.equal(m.sessionId,sid);assert.equal(m.observedAt,now-2000);assert.ok(loaded.diagnostics.some(x=>x.code==='PREFIX_OMITTED'));assert.doesNotMatch(JSON.stringify(loaded),/SECRET/);
+});
+test('pinned manager tail rejects missing init, foreign init, truncated final record and oversized/malformed current lines',async t=>{
+ for(const suffix of [events().slice(1,3).map(JSON.stringify).join('\n')+'\n',tailText()+JSON.stringify({type:'system',subtype:'init',session_id:old})+'\n',tailText()+'{"type":',tailText()+'{broken}\n',tailText()+JSON.stringify({padding:'y'.repeat(256*1024)})+'\n']){
+  const f=await tailFixture(t,suffix);assert.equal(typeof reader.readPinnedManagerWindow,'function');const anchor=await tailAnchor(f);await assert.rejects(()=>reader.readPinnedManagerWindow({root:f.root,now,anchor}),/EVIDENCE_INVALID|EVIDENCE_LIMIT/);
+ }
+});
+
+test('tail pin refuses receipt PID/SID drift, copied inode, getters and nonmanager anchors without invoking getters',async t=>{
+ const f=await tailFixture(t,tailText()),anchor=await tailAnchor(f);
+ for(const change of [{pid:101},{sessionId:old},{log:{...anchor.log,inode:'1'}}])await assert.rejects(()=>reader.readPinnedManagerWindow({root:f.root,now,anchor:{...anchor,...change}}),/RECEIPT_MISMATCH|EVIDENCE_CHANGED/);
+ let getters=0;const bad={...anchor};Object.defineProperty(bad,'pid',{enumerable:true,get(){getters++;return 100}});
+ await assert.rejects(()=>reader.readPinnedManagerWindow({root:f.root,now,anchor:bad}),/INVALID_TAIL_ANCHOR/);assert.equal(getters,0);
+ const wrapped={...anchor};Object.defineProperty(wrapped,'externalAgentId',{enumerable:true,get(){getters++;return manager}});
+ await assert.rejects(()=>reader.readOfflineSnapshot({...f.config(),managerTailAnchors:[wrapped]}),/INVALID_TAIL_ANCHOR/);assert.equal(getters,0);
+});
+test('tail detects moving file, inode swap, split UTF8 prefix, and missing event clock without fabricating time',async t=>{
+ const f=await tailFixture(t,tailText()),anchor=await tailAnchor(f),path=join(f.root,anchor.log.path);
+ let moved=false;const io={...fs,open:async(p,...args)=>{const h=await fs.open(p,...args);if(p!==path)return h;return{stat:()=>h.stat(),close:()=>h.close(),read:async(...args)=>{const r=await h.read(...args);if(!moved){moved=true;await fs.appendFile(path,'\n');}return r;}}}};
+ await assert.rejects(()=>reader.readPinnedManagerWindow({root:f.root,now,anchor},io),/EVIDENCE_CHANGED/);
+ const g=await tailFixture(t,JSON.stringify(events()[0])+'\n'),a=await tailAnchor(g);const out=await reader.readPinnedManagerWindow({root:g.root,now,anchor:a});assert.equal(out.sourceObservedAt,null);
+ const mismatch=await tailAnchor(g);await fs.rename(join(g.root,mismatch.log.path),join(g.root,mismatch.log.path)+'.old');await fs.writeFile(join(g.root,mismatch.log.path),tailText());await assert.rejects(()=>reader.readPinnedManagerWindow({root:g.root,now,anchor:mismatch}),/EVIDENCE_CHANGED/);
+});
+
+test('split multibyte prefix is discarded before decoding; missing current init is never inferred from pinned SID',async t=>{
+ const f=await fixture(t),path=join(f.root,'managers/runtime/manager.jsonl'),suffix=Buffer.from('\n'+tailText());let length=9*1024*1024;
+ if((length+suffix.length-8*1024*1024)%2===0)length++;
+ const prefix=Buffer.alloc(length);for(let i=0;i<length;i++)prefix[i]=i%2?0xa9:0xc3;
+ await fs.writeFile(path,Buffer.concat([prefix,suffix]));await fs.utimes(path,new Date(now-1000),new Date(now-1000));
+ const anchor=await tailAnchor(f),out=await reader.readPinnedManagerWindow({root:f.root,now,anchor});assert.equal(out.text.startsWith('{'),true);assert.equal(out.sourceObservedAt,now-2000);
+});
+test('pinned window cannot read a symlink/hardlink/group-writable log or mutate owner-selected pins after awaits',async t=>{
+ for(const mode of ['symlink','hardlink','writable','pinMutation']){
+  const f=await tailFixture(t,tailText()),anchor=await tailAnchor(f),path=join(f.root,anchor.log.path);
+  if(mode==='symlink'){await fs.rename(path,path+'.old');await fs.symlink(path+'.old',path);}
+  if(mode==='hardlink')await fs.link(path,path+'.other');
+  if(mode==='writable')await fs.chmod(path,0o666);
+  let io=fs;if(mode==='pinMutation'){const real=await fs.realpath(f.root);io={...fs,realpath:async p=>{anchor.pid=999;anchor.log.path='outside.jsonl';return p===f.root?real:fs.realpath(p);}};}
+  if(mode==='pinMutation'){const out=await reader.readPinnedManagerWindow({root:f.root,now,anchor},io);assert.equal(out.anchor.pid,100);assert.equal(out.anchor.log.path,'managers/runtime/manager.jsonl');}
+  else await assert.rejects(()=>reader.readPinnedManagerWindow({root:f.root,now,anchor},io),/UNSAFE_PATH/);
+ }
+});

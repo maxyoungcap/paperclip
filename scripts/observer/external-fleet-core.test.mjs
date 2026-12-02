@@ -293,3 +293,23 @@ test('partial resolved launch still requires a genuine receipt UUID before any I
     assert.equal(reads, 0);
   });
 });
+
+test('manager bounded-window handoff is shared with loader, admits honest Unknown with event-derived clock and explicit prefix loss',async()=>{
+ await fixture([init(),use(),result()],async(input)=>{
+  const fs=await import('node:fs/promises'),e=input.enrollment[0];e.roleKind='manager';
+  await fs.writeFile(join(input.root,e.receiptPath),JSON.stringify({pid:123,startedUTC:stamp(now-20000),resumedUTC:stamp(now-10000),resumed_session:session,log:join(input.root,e.logPath)}));
+  await fs.writeFile(join(input.root,e.logPath),'x'.repeat(9*1024*1024)+'\n'+[init(),use(),result()].map(JSON.stringify).join('\n')+'\n');
+  const pin=async path=>{const s=await fs.lstat(join(input.root,path));return{path,device:String(s.dev),inode:String(s.ino)}};
+  input.managerTailAnchors=[{externalAgentId:e.externalAgentId,lane:e.lane,pid:123,launchAt:now-10000,sessionId:session,receipt:await pin(e.receiptPath),log:await pin(e.logPath)}];
+  const out=await core.observeExternalFleetPartial(input);assert.equal(out.batch.observations.length,1);
+  const n=out.batch.observations[0];assert.equal(n.state,'unknown');assert.equal(n.reasonCode,'evidence_incomplete');assert.equal(n.evidence.coverage,'incomplete');assert.equal(n.evidence.sessionBound,true);assert.equal(n.evidence.sourceObservedAt,now-1000);assert.equal(n.evidence.processIdentityMatched,true);assert.equal(out.batch.coverage.complete,false);assert.doesNotMatch(JSON.stringify(out),/SECRET|receipt.json|worker.jsonl/);
+ });
+});
+
+test('manager-only tail pins cannot bypass worker full-file admission or revive unknown as Working',async()=>{
+ await fixture([init(),use(),result()],async input=>{
+  const fs=await import('node:fs/promises'),e=input.enrollment[0],pin=async path=>{const s=await fs.lstat(join(input.root,path));return{path,device:String(s.dev),inode:String(s.ino)}};
+  input.managerTailAnchors=[{externalAgentId:e.externalAgentId,lane:e.lane,pid:123,launchAt:now-10000,sessionId:session,receipt:await pin(e.receiptPath),log:await pin(e.logPath)}];
+  await assert.rejects(()=>core.observeExternalFleetPartial(input),/INVALID_TAIL_ANCHOR/);
+ });
+});

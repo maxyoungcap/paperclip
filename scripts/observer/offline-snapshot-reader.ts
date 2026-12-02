@@ -5,10 +5,17 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { resolveOfflineProfile } from './external-fleet-profile.ts';
 import type { CollectorSnapshot } from './collect-once.ts';
 
-export interface OfflineSnapshotConfig { profileJSON: string; profileDigest: string; enrollment: unknown; now: number }
-export type OfflineSnapshotIO = Pick<typeof fs, 'lstat' | 'realpath' | 'open'>;
+export interface ManagerTailAnchor {
+ externalAgentId:string;lane:string;pid:number;launchAt:number;sessionId:string;
+ receipt:{path:string;device:string;inode:string};log:{path:string;device:string;inode:string};
+}
+export interface OfflineSnapshotConfig { profileJSON: string; profileDigest: string; enrollment: unknown; now: number; managerTailAnchors?:ManagerTailAnchor[] }
+export interface OfflineSnapshotIO {
+ lstat(path:string):Promise<Stats>;realpath(path:string):Promise<string>;
+ open(path:string,flags:number):Promise<{stat():Promise<Stats>;read(buffer:Buffer,offset:number,length:number,position:number):Promise<{bytesRead:number}>;close():Promise<void>}>;
+}
 type Path = { lane: string; receiptSource: 'registry-row' | 'manager-receipt'; receiptPath: string | null; workerReceiptPath?: string; logPath: string };
-type Agent = { externalAgentId: string; approvedAttemptPaths: Path[] };
+type Agent = { externalAgentId: string; roleKind:string; approvedAttemptPaths: Path[] };
 type Metadata = Path & { pid: number; startedUTC: string; resumedUTC?: string; resumed_session?: string;
   sessionId: string | null; observedAt: number; fileBytes: number; latestInitWindowBytes: number | null;
   toolNames: Array<'Read'|'Edit'|'Write'|'Bash'|'other'>;
@@ -80,6 +87,79 @@ function summary(text:string,raw:Record<string,unknown>,at:number|null,now:numbe
  return {sessionId:session,toolNames:[...names],terminal,latestInitWindowBytes:initOffset===null?null:Buffer.byteLength(text)-initOffset,codes:[...codes]};
 }
 
+function copyManagerTailAnchor(raw:unknown):ManagerTailAnchor{
+ const own=(v:unknown,keys:string[]):v is Record<string,unknown>=>{
+  if(!v||typeof v!=='object'||Object.getPrototypeOf(v)!==Object.prototype||Reflect.ownKeys(v).length!==keys.length)return false;
+  return keys.every(k=>{const d=Object.getOwnPropertyDescriptor(v,k);return d?.enumerable===true&&Object.hasOwn(d,'value');});
+ };
+ const a=raw;
+ const pin=(v:unknown):v is ManagerTailAnchor['receipt']=>own(v,['path','device','inode'])&&typeof v.path==='string'&&!isAbsolute(v.path)&&!v.path.includes('\\')
+  &&v.path.split('/').every(p=>p&&p!=='.'&&p!=='..')&&typeof v.device==='string'&&/^[0-9]{1,20}$/.test(v.device)&&typeof v.inode==='string'&&/^[0-9]{1,20}$/.test(v.inode);
+ if(!own(a,['externalAgentId','lane','pid','launchAt','sessionId','receipt','log'])||!uuid(a.externalAgentId)||typeof a.lane!=='string'||!a.lane||!pid(a.pid)
+  ||typeof a.launchAt!=='number'||!Number.isSafeInteger(a.launchAt)||a.launchAt<0||!uuid(a.sessionId)||!pin(a.receipt)||!pin(a.log))fail('INVALID_TAIL_ANCHOR');
+ // Freeze primitive pins before any await; never retain caller getter references.
+ return {externalAgentId:a.externalAgentId,lane:a.lane,pid:a.pid,launchAt:a.launchAt,sessionId:a.sessionId,receipt:{...a.receipt},log:{...a.log}};
+}
+/** Copy only own-data pins, rejecting accessors before selecting any lane. */
+export function copyManagerTailAnchors(owner:object):ManagerTailAnchor[]{
+ const descriptor=Object.getOwnPropertyDescriptor(owner,'managerTailAnchors');
+ if(!descriptor)return[];
+ if(!Object.hasOwn(descriptor,'value'))fail('INVALID_TAIL_ANCHOR');
+ const raw=descriptor.value;if(!Array.isArray(raw)||Object.getPrototypeOf(raw)!==Array.prototype||raw.length>100||Reflect.ownKeys(raw).length!==raw.length+1)fail('INVALID_TAIL_ANCHOR');
+ const out:ManagerTailAnchor[]=[];
+ for(let i=0;i<raw.length;i++){const d=Object.getOwnPropertyDescriptor(raw,String(i));if(!d||!Object.hasOwn(d,'value'))fail('INVALID_TAIL_ANCHOR');out.push(copyManagerTailAnchor(d.value));}
+ return out;
+}
+
+/** Private bounded evidence handoff used by metadata loader AND observation core.
+ * Prefix loss is explicit and cannot establish complete activity coverage. No
+ * assumed session: a complete matching init must occur inside the read window.
+ */
+export async function readPinnedManagerWindow(input:{root:string;now:number;anchor:ManagerTailAnchor},io:OfflineSnapshotIO=fs){
+ const anchor=copyManagerTailAnchor(input.anchor);
+ if(anchor.launchAt>input.now)fail('INVALID_TAIL_ANCHOR');
+ const uid=process.getuid?.(),root=input.root;
+ if(uid===undefined||!isAbsolute(root)||await io.realpath(root)!==root)fail('UNSAFE_PATH');
+ const valid=(s:Stats,dir:boolean)=>s.uid===uid&&!s.isSymbolicLink()&&(s.mode&0o022)===0&&(dir?s.isDirectory():s.isFile()&&s.nlink===1);
+ const rootStat=await io.lstat(root);if(!valid(rootStat,true))fail('UNSAFE_PATH');
+ const same=(a:Stats,b:Stats)=>a.dev===b.dev&&a.ino===b.ino;
+ const read=async(pin:ManagerTailAnchor['log'],cap:number,tail:boolean)=>{
+  let path=root;const chain=[{path,stat:rootStat,dir:true}],parts=pin.path.split('/');
+  for(const[i,part]of parts.entries()){path=join(path,part);const stat=await io.lstat(path),dir=i<parts.length-1;if(!valid(stat,dir))fail('UNSAFE_PATH');chain.push({path,stat,dir});}
+  const expected=chain.at(-1)!.stat;if(String(expected.dev)!==pin.device||String(expected.ino)!==pin.inode)fail('EVIDENCE_CHANGED');
+  const check=async()=>{for(const e of chain){const current=await io.lstat(e.path);if(!valid(current,e.dir)||!same(current,e.stat))fail('UNSAFE_PATH');}if(await io.realpath(path)!==path)fail('UNSAFE_PATH');};
+  await check();if(!Number.isSafeInteger(expected.size)||expected.size<0||expected.mtimeMs>input.now)fail('EVIDENCE_INVALID');
+  if(!tail&&expected.size>cap)fail('EVIDENCE_LIMIT');
+  const handle=await io.open(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+  try{
+   const before=await handle.stat();if(!same(before,expected)||!valid(before,false)||before.size!==expected.size||before.mtimeMs!==expected.mtimeMs)fail('EVIDENCE_CHANGED');await check();
+   const start=tail?Math.max(0,before.size-cap):0,buffer=Buffer.alloc(Math.min(cap,before.size));let n=0;
+   while(n<buffer.length){const r=await handle.read(buffer,n,buffer.length-n,start+n);if(!Number.isInteger(r.bytesRead)||r.bytesRead<0||r.bytesRead>buffer.length-n)fail('EVIDENCE_INVALID');if(!r.bytesRead)break;n+=r.bytesRead;}
+   const after=await handle.stat();await check();const current=await io.lstat(path);
+   if(!same(after,before)||!same(current,before)||after.size!==before.size||current.size!==before.size||after.mtimeMs!==before.mtimeMs||current.mtimeMs!==before.mtimeMs||n!==buffer.length)fail('EVIDENCE_CHANGED');
+   let bytes=buffer.subarray(0,n);if(start){const boundary=bytes.indexOf(10);if(boundary<0)fail('EVIDENCE_LIMIT');bytes=bytes.subarray(boundary+1);}
+   let text:string;try{text=new TextDecoder('utf-8',{fatal:true}).decode(bytes);}catch{return fail('EVIDENCE_INVALID');}
+   return{text,fileBytes:before.size,prefixOmitted:start>0,windowBytes:bytes.length,mtime:before.mtimeMs};
+  }finally{await handle.close();}
+ };
+ const first=await read(anchor.receipt,RECEIPT,false),receipt=json(first.text);
+ const matches=(r:unknown)=>object(r)&&r.pid===anchor.pid&&launch(r,input.now)===anchor.launchAt&&r.resumed_session===anchor.sessionId&&r.log===resolve(root,anchor.log.path);
+ if(!matches(receipt))fail('RECEIPT_MISMATCH');
+ const log=await read(anchor.log,FILE,true);if(!log.text.endsWith('\n'))fail('EVIDENCE_INVALID');
+ let init=false,sourceObservedAt:number|null=null;
+ for(const line of log.text.split('\n')){
+  if(!line.trim())continue;if(Buffer.byteLength(line)>LINE)fail('EVIDENCE_LIMIT');
+  const row=json(line);if(!object(row))fail('EVIDENCE_INVALID');
+  if(row.type==='system'&&row.subtype==='init'){if(row.session_id!==anchor.sessionId)fail('EVIDENCE_INVALID');init=true;}
+  if(init&&typeof row.session_id==='string'&&row.session_id!==anchor.sessionId)fail('EVIDENCE_INVALID');
+  if(init&&row.session_id===anchor.sessionId){const at=stamp(row.timestamp,input.now);if(at!==null&&at>=anchor.launchAt)sourceObservedAt=Math.max(sourceObservedAt??0,at);}
+ }
+ if(!init)fail('EVIDENCE_INVALID');
+ const last=await read(anchor.receipt,RECEIPT,false);if(last.text!==first.text||!matches(json(last.text)))fail('EVIDENCE_CHANGED');
+ const final=await io.lstat(resolve(root,anchor.log.path));if(!valid(final,false)||String(final.dev)!==anchor.log.device||String(final.ino)!==anchor.log.inode||final.size!==log.fileBytes||final.mtimeMs!==log.mtime)fail('EVIDENCE_CHANGED');
+ return{...log,receiptText:first.text,sourceObservedAt,anchor};
+}
+
 /** Explicit, bounded private metadata read. No discovery, commands, transport,
  * credentials, state writes or activation. Trusted-owned tree required; Node's
  * path rechecks are not openat/hermetic protection against repeated same-user swaps.
@@ -141,10 +221,21 @@ export async function readOfflineSnapshot(c:OfflineSnapshotConfig,options:{io?:O
     if(raw.lane!==path.lane||raw.log!==expectedLog||!matches.length)fail('RECEIPT_MISMATCH');
    }
    const at=launch(raw,c.now);if(at===null)fail('LAUNCH_UNVERIFIED');
-   const log=await read(path.logPath,FILE);
+   const anchors=copyManagerTailAnchors(c);
+   const selected=anchors.filter(a=>a.externalAgentId===agent.externalAgentId&&a.lane===path.lane);
+   if(selected.length>1)fail('INVALID_TAIL_ANCHOR');
+   let window:Awaited<ReturnType<typeof readPinnedManagerWindow>>|undefined;
+   if(selected.length){
+    if(agent.roleKind!=='manager'||path.receiptSource!=='manager-receipt'||selected[0].receipt.path!==receiptPath||selected[0].log.path!==path.logPath)fail('INVALID_TAIL_ANCHOR');
+    window=await readPinnedManagerWindow({root,now:c.now,anchor:selected[0]},io);
+    if(window.receiptText!==receiptFile.text)fail('EVIDENCE_CHANGED');
+   }
+   const log=window?{text:window.text,size:window.fileBytes,mtime:window.sourceObservedAt??Math.floor(window.mtime),limited:false}:await read(path.logPath,FILE);
    let details:ReturnType<typeof summary>;
    if(log.text===null){details={sessionId:null,toolNames:[],terminal:null,latestInitWindowBytes:null,codes:[log.limited?'STREAM_LIMIT':'LAUNCH_UNVERIFIED']};}
    else details=summary(log.text,raw,at,c.now);
+   if(window?.prefixOmitted)details.codes.push('PREFIX_OMITTED');
+   if(window&&window.sourceObservedAt===null)details.codes.push('SOURCE_TIME_UNAVAILABLE');
    const {codes,...fields}=details;
    const row:Metadata={lane:path.lane,receiptSource:path.receiptSource,receiptPath:path.receiptPath,logPath:path.logPath,
     pid:raw.pid,startedUTC:raw.startedUTC,...Object.hasOwn(raw,'resumedUTC')?{resumedUTC:raw.resumedUTC as string}:{},...Object.hasOwn(raw,'resumed_session')?{resumed_session:raw.resumed_session as string}:{},

@@ -83,3 +83,13 @@ test('deadline aborts an unresponsive injected runner without real-clock sleeps'
   t.mock.timers.tick(1000);
   const out = await pending; assert.equal(out.identityMatched, false); assert.equal(out.reason, 'RUNNER_TIMEOUT'); assert.equal(aborted, true);
 });
+
+test('physically pinned native claude.exe accounting name stays exact; old cli label or copied executable inode cannot match',async()=>{
+ const native={...input(),approvedAccountingName:'claude.exe',executable:{...input().executable,path:'/approved/claude.exe'}};
+ const nativePs=Buffer.from(ps().toString().replace(' claude\n',' claude.exe\n'));
+ const nativeFiles=Buffer.from(lsof().toString().replace('n/approved/bin/claude\0','n/approved/claude.exe\0'));
+ const runner=async exe=>result(exe==='/bin/ps'?nativePs:nativeFiles);
+ assert.equal((await inspectDarwinProcess(native,runner)).identityMatched,true);
+ assert.equal((await inspectDarwinProcess({...native,approvedAccountingName:'claude'},runner)).reason,'ACCOUNTING_NAME_MISMATCH');
+ assert.equal((await inspectDarwinProcess({...native,executable:{...native.executable,inode:'1'}},runner)).identityMatched,false);
+});

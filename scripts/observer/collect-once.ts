@@ -6,6 +6,7 @@ import type { LocalObserverTransport } from './local-http-transport.ts';
 import { withObserverLedger, type ObserverLedgerBinding, type ObserverLedgerIO, type ObserverAttemptIdentity } from './ledger.ts';
 import { resolveOfflineProfile, bindOfflineWorkerReceipt } from './external-fleet-profile.ts';
 import { observeExternalFleetPartial, type ExternalFleetPartialInput, type ObserverFileSystem } from './external-fleet-core.ts';
+import { copyManagerTailAnchors, type ManagerTailAnchor } from './offline-snapshot-reader.ts';
 import { inspectDarwinProcess, type DarwinProcessInput, type ProcessEvidenceRunner } from './darwin-process-evidence.ts';
 import { externalObservationSchema, externalObservationBatchSchema } from '../../packages/shared/src/validators/external-observer.ts';
 import type { ExternalObservation, ExternalObservationBatch } from '../../packages/shared/src/types/external-observer.ts';
@@ -15,6 +16,7 @@ export interface CollectOnceConfig {
   optIn: true; ownedIsolatedInstance: true; expectedCommit: string; rootVerifiedCommit: string;
   binding: ObserverLedgerBinding; directory: string; profileJSON: string; enrollment: unknown;
   rosterLanes: Array<{ externalAgentId: string; lane: string }>; processApprovals: ProcessApproval[];
+  managerTailAnchors?: ManagerTailAnchor[];
 }
 export interface CollectorSnapshot {
   metadata: unknown;
@@ -135,6 +137,18 @@ export async function collectObserverOnce(c: CollectOnceConfig, d: CollectOnceDe
     if (!Array.isArray(c.rosterLanes) || c.rosterLanes.length !== profile.agents.length || new Set(c.rosterLanes.map(e=>e.externalAgentId)).size !== profile.agents.length
       || c.rosterLanes.some(e=>!profile.agents.some(a=>a.externalAgentId===e.externalAgentId && a.approvedAttemptPaths.some(p=>p.lane===e.lane)))
       || !Array.isArray(c.processApprovals) || c.processApprovals.length > 100) fail('INVALID_CONFIG');
+    // Optional trusted pins are copied without getters BEFORE ledger or transport.
+    // Every pin must name one exact approved manager receipt path, not an unknown
+    // actor, registry worker, or a second ambiguous pin for the same manager.
+    const managerTailAnchors=copyManagerTailAnchors(c);
+    const pinned=new Set<string>();
+    for(const anchor of managerTailAnchors){
+      const owner=profile.agents.find(a=>a.externalAgentId===anchor.externalAgentId);
+      const paths=owner?.approvedAttemptPaths.filter(p=>p.lane===anchor.lane&&p.receiptSource==='manager-receipt'
+        &&p.receiptPath===anchor.receipt.path&&p.logPath===anchor.log.path)??[];
+      if(owner?.roleKind!=='manager'||paths.length!==1||anchor.launchAt>at||pinned.has(anchor.externalAgentId))fail('INVALID_CONFIG');
+      pinned.add(anchor.externalAgentId);
+    }
     receipt.sourceId = binding.sourceId;
     const client = createObserverClient(binding, d.auth, d.transport);
     const result = await withObserverLedger(c.directory, binding, async ledger => {
@@ -196,7 +210,7 @@ export async function collectObserverOnce(c: CollectOnceConfig, d: CollectOnceDe
             taskTools:a.taskTools,assignments:a.assignments };
         });
         const observed = await observeExternalFleetPartial({ root:profile.approvedRoot,now:collectedAt,collectedAt,companyId:binding.companyId,sourceId:binding.sourceId,
-          collectorEpoch:binding.collectorEpoch,sequence:(state.committedSequence??-1)+1,enrollment:roster,processes }, d.evidenceIO);
+          collectorEpoch:binding.collectorEpoch,sequence:(state.committedSequence??-1)+1,enrollment:roster,processes,managerTailAnchors }, d.evidenceIO);
         const gaps: Array<{ externalAgentId: string; code: string }> = [...observed.omissions];
         const observations=observed.batch.observations.filter(n=>{
           const a=attempts.find(a=>a.attemptId===n.attemptId),e=n.evidence;

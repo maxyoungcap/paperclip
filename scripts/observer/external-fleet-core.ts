@@ -2,6 +2,7 @@ import { constants } from 'node:fs';
 import type { Stats } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { resolve, join, isAbsolute } from 'node:path';
+import { readPinnedManagerWindow, copyManagerTailAnchors, type ManagerTailAnchor } from './offline-snapshot-reader.ts';
 import { externalObservationBatchSchema, externalObservationSchema } from '../../packages/shared/src/validators/external-observer.ts';
 import type { ExternalAssignment, ExternalObservation, ExternalObservationBatch } from '../../packages/shared/src/types/external-observer.ts';
 
@@ -20,6 +21,7 @@ export interface ExternalFleetInput {
   collectorEpoch: string; sequence: number; enrollment: ExternalFleetEnrollment[];
   /** Caller-owned process evidence, collected read-only; PID alone is insufficient. */
   processes: Array<{ pid: number; startedAt: number; identityMatched: boolean }>;
+  managerTailAnchors?: ManagerTailAnchor[];
 }
 /** Full server roster; unresolved launches are omitted, never assigned fake UUIDs. */
 export interface ExternalFleetPartialInput extends Omit<ExternalFleetInput, 'enrollment'> {
@@ -152,7 +154,16 @@ export async function observeExternalFleet(input: ExternalFleetInput, io: Observ
 
 async function extractObservation(input: ExternalFleetInput | ExternalFleetPartialInput, e: ExternalFleetEnrollment,
   root: string, rootIdentity: Stats, io: ObserverFileSystem, partial = false): Promise<ExternalObservation> {
-  const receiptFile = await readAllowed(root!, rootIdentity!, e.receiptPath, io, partial), log = await readAllowed(root!, rootIdentity!, e.logPath, io, partial);
+  const anchors=copyManagerTailAnchors(input);
+  const selected=anchors.filter(a=>a.externalAgentId===e.externalAgentId&&a.lane===e.lane);
+  if(selected.length>1)fail('INVALID_TAIL_ANCHOR');
+  let window:Awaited<ReturnType<typeof readPinnedManagerWindow>>|undefined;
+  if(selected.length){
+    if(e.roleKind!=='manager'||selected[0].receipt.path!==e.receiptPath||selected[0].log.path!==e.logPath)fail('INVALID_TAIL_ANCHOR');
+    window=await readPinnedManagerWindow({root,now:input.collectedAt,anchor:selected[0]},io);
+  }
+  const receiptFile=window?{text:window.receiptText}:await readAllowed(root,rootIdentity,e.receiptPath,io,partial);
+  const log=window?{text:window.text,mtime:window.sourceObservedAt}:await readAllowed(root,rootIdentity,e.logPath,io,partial);
   let receipt: Record<string, any>;
   try { receipt = object(JSON.parse(receiptFile.text)) ?? fail('EVIDENCE_INVALID'); } catch { fail('EVIDENCE_INVALID'); }
   const originalStartedAt = date(receipt!.startedUTC, input.collectedAt);
@@ -222,6 +233,7 @@ async function extractObservation(input: ExternalFleetInput | ExternalFleetParti
       }
     }
   }
+  if(window?.prefixOmitted)complete=false;
   const sessionBound = launchValid && session !== null && (!hasResume || session === resumedSession);
   if (!sessionBound) complete = false;
   const freshness = input.now - input.collectedAt <= 45_000 ? 'fresh' : 'stale';
@@ -246,7 +258,7 @@ async function extractObservation(input: ExternalFleetInput | ExternalFleetParti
     evidence: { receiptRef: e.receiptRef, parserVersion: 1, processIdentityMatched: processMatched,
       attemptStartedAt: startedAt, sessionBound,
       lastSuccessfulTaskToolAt: lastTool, lastSuccessfulTaskToolKind: toolKind, terminal,
-      sourceObservedAt: log.mtime <= input.collectedAt ? Math.floor(log.mtime) : null,
+      sourceObservedAt: log.mtime!==null&&log.mtime <= input.collectedAt ? Math.floor(log.mtime) : null,
       freshness, coverage: complete ? 'complete' : 'incomplete' },
   };
 }
