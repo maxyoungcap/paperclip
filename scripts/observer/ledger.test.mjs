@@ -184,3 +184,128 @@ test('client and ledger compose with injected fake auth only; raw context never 
  await withObserverLedger(dir,binding,async l=>{await l.prepare(status(),body(),[]);const r=await l.send(status(),client.post);assert.equal(r.kind,'ACKNOWLEDGED_DURABLE');});
  assert.equal(calls.length,1);assert.equal(calls[0].body,body());assert.doesNotMatch(await fs.readFile(join(dir,'state.json'),'utf8'),/SECRET|Cookie|auth/i);
 });
+
+// Real normal old/new ledgers; only transport/status facts are synthetic.
+async function carryFixture(t){
+ const api=await import('./ledger.ts'), {resolveOfflineProfile}=await import('./external-fleet-profile.ts');
+ const root=await fixture(t),oldDir=join(root,'old'),newDir=join(root,'new');await fs.mkdir(oldDir,{mode:0o700});await fs.mkdir(newDir,{mode:0o700});
+ const now=1800000000000,epoch2='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',op='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+ const ids=['44444444-4444-4444-8444-444444444444','55555555-5555-4555-8555-555555555555','66666666-6666-4666-8666-666666666666','77777777-7777-4777-8777-777777777777','88888888-8888-4888-8888-888888888888','99999999-9999-4999-8999-999999999999'];
+ const member=(i)=>({agentKey:'actor-'+i,externalAgentId:ids[i],reportsToAgentKey:i<4?null:'actor-0',roleKind:i<4?'manager':'worker',providerKind:'claude',approvedLaneAliases:['lane-'+i],approvedAttemptPaths:[{lane:'lane-'+i,receiptSource:'registry-row',receiptPath:null,workerReceiptPath:'workers/lane-'+i+'/receipt.json',logPath:'workers/lane-'+i+'/worker.jsonl'}],configuredModel:null,reportedModels:[],configuredBillingRoute:'unknown',taskTools:[],assignments:[]});
+ const oldProfile={profileVersion:1,adapter:'managed-pool-claude-jsonl-v1',binding:{companyId,sourceId,sourceKey:'fixture',collectorEpoch},approvedRoot:join(root,'metadata'),registryPath:'control/workers.json',agents:[0,1,2,3,4].map(member)};
+ const newProfile=structuredClone(oldProfile);newProfile.binding.collectorEpoch=epoch2;newProfile.agents=[0,1,2,3,5].map(member);
+ const enroll=profile=>({...profile.binding,projects:[{sourceKey:'redmine',projectKey:'buildme'}],agents:profile.agents.map(a=>({agentKey:a.agentKey,externalAgentId:a.externalAgentId,reportsToExternalAgentId:a.reportsToAgentKey?ids[0]:null,roleKind:a.roleKind,providerKind:a.providerKind}))});
+ const oldEnrollment=enroll(oldProfile),newEnrollment=enroll(newProfile),oldJSON=JSON.stringify(oldProfile),newJSON=JSON.stringify(newProfile);
+ const oldBinding={...binding,profileDigest:digest(oldJSON)},newBinding={...binding,collectorEpoch:epoch2,profileDigest:digest(newJSON)};
+ const metadata=oldProfile.agents.map((a,i)=>({lane:'lane-'+i,receiptSource:'registry-row',receiptPath:null,logPath:a.approvedAttemptPaths[0].logPath,pid:100+i,startedUTC:new Date(now-10000).toISOString(),sessionId:null,observedAt:now,fileBytes:100,latestInitWindowBytes:100,toolNames:[],terminal:null}));
+ const resolved=resolveOfflineProfile({now,profile:oldProfile,enrollment:oldEnrollment,metadata,processes:[],attempts:[]});
+ const nonce=()=>crypto.randomUUID();const attempts=resolved.nextAttempts.map(a=>({...a,receiptRef:nonce()}));
+ const oldBody=JSON.parse(body());oldBody.coverage.enrolledCount=5;
+ await withObserverLedger(oldDir,oldBinding,async l=>{await l.prepare(status(),JSON.stringify(oldBody),attempts);await l.send(status(),async()=>ack());});
+ const oldBytes=await fs.readFile(join(oldDir,'state.json'),'utf8');
+ const canonical=value=>Array.isArray(value)?'['+value.map(canonical).join(',')+']':value&&typeof value==='object'?'{'+Object.keys(value).sort().map(k=>JSON.stringify(k)+':'+canonical(value[k])).join(',')+'}':JSON.stringify(value);
+ const roster=(profile,revision,retired=false)=>{const result={sourceId,rosterRevision:revision,rosterDigest:'',collectorEpoch:profile.binding.collectorEpoch,members:profile.agents.map(a=>({agentKey:a.agentKey,externalAgentId:a.externalAgentId,displayName:a.agentKey,roleKind:a.roleKind,providerKind:a.providerKind,reportsToAgentKey:a.reportsToAgentKey,lifecycle:'included',retiredAt:null})).concat(retired?[{agentKey:'actor-4',externalAgentId:ids[4],displayName:'actor-4',roleKind:'worker',providerKind:'claude',reportsToAgentKey:'actor-0',lifecycle:'retired',retiredAt:now}]:[])};result.members.sort((a,b)=>a.agentKey.localeCompare(b.agentKey));result.rosterDigest=digest(canonical(result.members));return result;};
+ const transition={rootVerified:true,origin:binding.origin,companyId,sourceId,sourceKey:'fixture',requestId:op,previousEpoch:collectorEpoch,previousRosterRevision:0,
+  reconcileResponse:{applied:true,replayed:false,roster:roster(newProfile,1,true)},newStatus:{...status(),collectorEpoch:epoch2,collectedAt:null,receivedAt:null,coverage:{complete:false,enrolledCount:5,observedCount:0}}};
+ const exportInput={operationId:op,directory:oldDir,binding:oldBinding,profileJSON:oldJSON,enrollmentJSON:JSON.stringify(oldEnrollment),retainedExternalAgentIds:ids.slice(0,4),verifiedStatusJSON:JSON.stringify(status(0)),verifiedRosterJSON:JSON.stringify(roster(oldProfile,0)),transportCleanup:'confirmed'};
+ const importInput={oldDirectory:oldDir,newDirectory:newDir,oldBinding,newBinding,oldProfileJSON:oldJSON,newProfileJSON:newJSON,oldEnrollmentJSON:JSON.stringify(oldEnrollment),newEnrollmentJSON:JSON.stringify(newEnrollment),transitionJSON:JSON.stringify(transition),exportJSON:''};
+ return {api,resolveOfflineProfile,now,oldDir,newDir,oldBinding,newBinding,oldProfile,newProfile,oldEnrollment,newEnrollment,metadata,attempts,ids,oldBytes,exportInput,importInput,transition};
+}
+test('epoch carryover retains four same-launch IDs instead of minting new empty-ledger nonces',async t=>{
+ const f=await carryFixture(t);let state;
+ await withObserverLedger(f.newDir,f.newBinding,async l=>{state=l.snapshot();});
+ const packet=await f.api.exportObserverIdentityCarryover(f.exportInput);f.importInput.exportJSON=JSON.stringify(packet);
+ await f.api.importObserverIdentityCarryover(f.importInput);await withObserverLedger(f.newDir,f.newBinding,async l=>{state=l.snapshot();});
+ const metadata=f.metadata.filter((_,i)=>i<4);
+ const out=f.resolveOfflineProfile({now:f.now,profile:f.newProfile,enrollment:f.newEnrollment,metadata,processes:[],attempts:state.attempts.map(({receiptRef,...a})=>a)});
+ for(const a of f.attempts.slice(0,4))assert.equal(out.nodes.find(n=>n.externalAgentId===a.externalAgentId).attemptId,a.attemptId,'same launch must preserve nonce across epoch');
+ assert.equal(state.attempts.length,4);assert.equal(state.committedSequence,null);assert.equal(state.pending,null);assert.equal(state.ack,null);
+ for(const a of state.attempts)assert.equal(a.receiptRef,f.attempts.find(old=>old.attemptId===a.attemptId).receiptRef);
+ assert.equal(await fs.readFile(join(f.oldDir,'state.json'),'utf8'),f.oldBytes);
+});
+async function exported(t){const f=await carryFixture(t);f.packet=await f.api.exportObserverIdentityCarryover(f.exportInput);f.importInput.exportJSON=JSON.stringify(f.packet);return f;}
+test('carryover reimport is idempotent only before first preparation; old bytes remain unchanged',async t=>{
+ const f=await exported(t);const first=await f.api.importObserverIdentityCarryover(f.importInput);assert.deepEqual(first,{operationId:f.packet.operationId,importedCount:4,replayed:false,oldStateUnchanged:true});
+ const bytes=await fs.readFile(join(f.newDir,'state.json'),'utf8');const second=await f.api.importObserverIdentityCarryover(f.importInput);assert.equal(second.replayed,true);assert.equal(await fs.readFile(join(f.newDir,'state.json'),'utf8'),bytes);
+ const conflicting=structuredClone(f.importInput),packet=JSON.parse(conflicting.exportJSON),transition=JSON.parse(conflicting.transitionJSON);packet.operationId='cccccccc-cccc-4ccc-8ccc-cccccccccccc';transition.requestId=packet.operationId;conflicting.exportJSON=JSON.stringify(packet);conflicting.transitionJSON=JSON.stringify(transition);
+ await assert.rejects(f.api.importObserverIdentityCarryover(conflicting),{message:'CARRYOVER_CONFLICT'});
+ await withObserverLedger(f.newDir,f.newBinding,async l=>{const pending=JSON.parse(body());pending.collectorEpoch=f.newBinding.collectorEpoch;pending.coverage.enrolledCount=5;await l.prepare({...status(),collectorEpoch:f.newBinding.collectorEpoch},JSON.stringify(pending),l.snapshot().attempts);});
+ await assert.rejects(f.api.importObserverIdentityCarryover(f.importInput),{message:'CARRYOVER_DEST_USED'});assert.equal(await fs.readFile(join(f.oldDir,'state.json'),'utf8'),f.oldBytes);
+});
+test('pending old outcome, changed old bytes, altered nonce and unverified transition refuse carryover',async t=>{
+ for(const mode of ['pending','changed','nonce','receiptRef','unverified','oldEpoch','newSequence','crosswalk','lane']){
+  const f=await exported(t);
+  if(mode==='pending'){await withObserverLedger(f.oldDir,f.oldBinding,async l=>{const b=JSON.parse(body());b.sequence=1;b.coverage.enrolledCount=5;await l.prepare(status(0),JSON.stringify(b),l.snapshot().attempts);});}
+  if(mode==='changed')await fs.appendFile(join(f.oldDir,'state.json'),'\n');
+  if(mode==='receiptRef'){f.packet.attempts[0].receiptRef=crypto.randomUUID();f.importInput.exportJSON=JSON.stringify(f.packet);}
+  if(mode==='nonce'){f.packet.attempts[0].attemptId=crypto.randomUUID();f.importInput.exportJSON=JSON.stringify(f.packet);}
+  if(mode==='unverified'){f.transition.rootVerified=false;f.importInput.transitionJSON=JSON.stringify(f.transition);}
+  if(mode==='oldEpoch')f.importInput.newBinding.collectorEpoch=collectorEpoch;
+  if(mode==='newSequence'){f.transition.newStatus.lastSequence=0;f.importInput.transitionJSON=JSON.stringify(f.transition);}
+  if(mode==='crosswalk'){f.transition.reconcileResponse.roster.members[0].externalAgentId=crypto.randomUUID();f.importInput.transitionJSON=JSON.stringify(f.transition);}
+  if(mode==='lane'){const p=JSON.parse(f.importInput.newProfileJSON);p.agents[0].approvedAttemptPaths[0].logPath='workers/foreign/worker.jsonl';f.importInput.newProfileJSON=JSON.stringify(p);f.importInput.newBinding.profileDigest=digest(f.importInput.newProfileJSON);}
+  await assert.rejects(f.api.importObserverIdentityCarryover(f.importInput),e=>/CARRYOVER|BINDING/.test(e.message),mode);
+  assert.equal(await fs.readFile(join(f.newDir,'state.json'),'utf8').catch(()=>null),null,mode+' no destination write');
+ }
+});
+test('carryover strict input descriptors/JSON and canonical lock/path ownership fail closed',async t=>{
+ const f=await exported(t);let getterCalls=0;const bad={...f.importInput};Object.defineProperty(bad,'exportJSON',{enumerable:true,get(){getterCalls++;return f.importInput.exportJSON;}});
+ await assert.rejects(f.api.importObserverIdentityCarryover(bad),{message:'CARRYOVER_INVALID'});assert.equal(getterCalls,0);
+ await assert.rejects(f.api.importObserverIdentityCarryover({...f.importInput,exportJSON:f.importInput.exportJSON.slice(0,-1)+',"schemaVersion":1}'}),{message:'CARRYOVER_INVALID'});
+ await assert.rejects(f.api.importObserverIdentityCarryover({...f.importInput,newDirectory:join(f.oldDir,'nested')}),{message:'CARRYOVER_INVALID'});
+ const link=f.newDir+'-alias';await fs.symlink(f.newDir,link);await assert.rejects(f.api.importObserverIdentityCarryover({...f.importInput,newDirectory:link}),{message:'UNSAFE_STATE'});
+ await withObserverLedger(f.oldDir,f.oldBinding,async()=>{await assert.rejects(f.api.importObserverIdentityCarryover(f.importInput),{message:'LOCK_HELD'});});
+ assert.equal(await fs.readFile(join(f.oldDir,'state.json'),'utf8'),f.oldBytes);assert.deepEqual(await fs.readdir(f.newDir),[]);
+});
+test('rename-visible carryover after failed directory durability retries same import without overwrite',async t=>{
+ const f=await exported(t);let syncs=0,hit=false;const io={...fs,async open(path,flags,mode){const h=await fs.open(path,flags,mode);if(String(path)!==f.newDir)return h;return new Proxy(h,{get(o,k){if(k==='sync')return async()=>{syncs++;if(syncs===2){hit=true;throw Error('private injected fault');}return h.sync();};const v=Reflect.get(o,k);return typeof v==='function'?v.bind(o):v;}});}};
+ await assert.rejects(f.api.importObserverIdentityCarryover(f.importInput,{io}),{message:'STATE_DURABILITY_FAILED'});assert.equal(hit,true);
+ const before=await fs.readFile(join(f.newDir,'state.json'),'utf8');const result=await f.api.importObserverIdentityCarryover(f.importInput);assert.equal(result.replayed,true);assert.equal(await fs.readFile(join(f.newDir,'state.json'),'utf8'),before);assert.equal(await fs.readFile(join(f.oldDir,'state.json'),'utf8'),f.oldBytes);
+});
+test('same-launch carryover flows through normal collectOnce, excludes retired actor and allocates new actor normally',async t=>{
+ const f=await exported(t);await f.api.importObserverIdentityCarryover(f.importInput);
+ const {collectObserverOnce}=await import('./collect-once.ts');const metadata=[],receipts=[],root=f.newProfile.approvedRoot;await fs.mkdir(root,{mode:0o700});
+ const sid='dddddddd-dddd-4ddd-8ddd-dddddddddddd',stamp=n=>new Date(n).toISOString();
+ for(const [i,a]of f.newProfile.agents.entries()){
+  const path=a.approvedAttemptPaths[0],dir=join(root,'workers',path.lane);await fs.mkdir(dir,{recursive:true,mode:0o700});
+  const receipt={lane:path.lane,pid:100+i,startedUTC:stamp(f.now-10000),log:join(root,path.logPath)};
+  const events=[{type:'system',subtype:'init',session_id:sid,timestamp:stamp(f.now-5000)},...(i===0?[{type:'result',subtype:'success',is_error:false,session_id:sid,timestamp:stamp(f.now-1000)}]:[{type:'assistant',session_id:sid,timestamp:stamp(f.now-2000),message:{content:[]}}])];
+  await fs.writeFile(join(root,path.workerReceiptPath),JSON.stringify(receipt),{mode:0o600});await fs.writeFile(join(root,path.logPath),events.map(JSON.stringify).join('\n'),{mode:0o600});await fs.utimes(join(root,path.logPath),new Date(f.now-1000),new Date(f.now-1000));
+  metadata.push({lane:path.lane,receiptSource:'registry-row',receiptPath:null,logPath:path.logPath,pid:receipt.pid,startedUTC:receipt.startedUTC,sessionId:sid,observedAt:f.now,fileBytes:1000,latestInitWindowBytes:1000,toolNames:[],terminal:i===0?{kind:'success',at:f.now-1000}:null});
+  receipts.push({externalAgentId:a.externalAgentId,lane:path.lane,receipt:{path:path.workerReceiptPath,value:receipt}});
+ }
+ let stored,posts=0;const nowStatus=()=>({...status(stored?0:null),collectorEpoch:f.newBinding.collectorEpoch});
+ const transport=async request=>{
+  const response=body=>({status:200,redirected:false,body:JSON.stringify(body)});
+  if(request.path==='/api/cli-auth/me')return response({source:'local_implicit'});
+  if(request.path.endsWith('/status'))return response(nowStatus());
+  if(request.method==='POST'){
+   posts++;stored=JSON.parse(request.body);assert.equal(stored.sequence,0);assert.equal(stored.observations.some(n=>n.externalAgentId===f.ids[4]),false);
+   for(const old of f.attempts.slice(0,4)){const n=stored.observations.find(n=>n.externalAgentId===old.externalAgentId);assert.equal(n.attemptId,old.attemptId);assert.equal(n.evidence.receiptRef,old.receiptRef);}
+   const newActor=stored.observations.find(n=>n.externalAgentId===f.ids[5]);assert.ok(newActor);assert.equal(f.attempts.some(a=>a.attemptId===newActor.attemptId),false);
+   // The retained terminal is not cleared or relabeled working by identity migration.
+   assert.equal(stored.observations.find(n=>n.externalAgentId===f.ids[0]).state,'returned');
+   return {status:201,redirected:false,body:JSON.stringify({accepted:true,replayed:false,source:nowStatus()})};
+  }
+  return response({source:{...nowStatus(),displayName:'Fixture',collectedAt:f.now,receivedAt:f.now,freshness:'fresh',coverage:stored.coverage,retentionDays:7,capacity:{state:'available',batchLimit:4096,byteLimit:268435456,acceptedBatches:1,acceptedBytes:1000}},agents:f.newProfile.agents.map(a=>{const n=stored.observations.find(n=>n.externalAgentId===a.externalAgentId);return {origin:'external_observation',externalAgentId:a.externalAgentId,sourceId,displayName:a.agentKey,roleKind:a.roleKind,providerKind:a.providerKind,reportsToExternalAgentId:a.reportsToAgentKey?f.ids[0]:null,observation:{...n,reportedState:n.state,freshness:'fresh',collectedAt:f.now,receivedAt:f.now,assignments:[]}};})});
+ };transport.quiesce=async()=>({kind:'QUIESCENT'});
+ const result=await collectObserverOnce({optIn:true,ownedIsolatedInstance:true,expectedCommit:'a'.repeat(40),rootVerifiedCommit:'a'.repeat(40),binding:f.newBinding,directory:f.newDir,profileJSON:JSON.stringify(f.newProfile),enrollment:f.newEnrollment,rosterLanes:f.newProfile.agents.map(a=>({externalAgentId:a.externalAgentId,lane:a.approvedAttemptPaths[0].lane})),processApprovals:[]},{auth:{kind:'local_implicit'},transport,now:()=>f.now,readSnapshot:async()=>({metadata,receipts})});
+ assert.equal(result.kind,'ACKNOWLEDGED_DURABLE',JSON.stringify({result,observations:stored?.observations.map(n=>({id:n.externalAgentId,state:n.state,terminal:n.evidence.terminal}))}));assert.equal(result.readback,'verified');assert.equal(posts,1);assert.equal(await fs.readFile(join(f.oldDir,'state.json'),'utf8'),f.oldBytes);
+ const state=JSON.parse(await fs.readFile(join(f.newDir,'state.json'),'utf8'));assert.equal(state.attempts.length,5);assert.equal(state.pending,null);
+});
+test('carryover does not suppress normal new-launch allocation or import a subset/retargeted actor',async t=>{
+ const f=await exported(t);await f.api.importObserverIdentityCarryover(f.importInput);let state;await withObserverLedger(f.newDir,f.newBinding,async l=>{state=l.snapshot();});
+ const metadata=structuredClone(f.metadata.filter((_,i)=>i<4));metadata[0].startedUTC=new Date(f.now-5000).toISOString();
+ const out=f.resolveOfflineProfile({now:f.now,profile:f.newProfile,enrollment:f.newEnrollment,metadata,processes:[],attempts:state.attempts.map(({receiptRef,...a})=>a)});
+ assert.notEqual(out.nodes.find(n=>n.externalAgentId===f.ids[0]).attemptId,f.attempts[0].attemptId);assert.equal(out.nextAttempts.length,5);
+ const g=await carryFixture(t);g.exportInput.retainedExternalAgentIds=g.ids.slice(0,1);g.importInput.exportJSON=JSON.stringify(await g.api.exportObserverIdentityCarryover(g.exportInput));
+ await assert.rejects(g.api.importObserverIdentityCarryover(g.importInput),{message:'CARRYOVER_INVALID'});
+ const h=await exported(t),profile=JSON.parse(h.importInput.newProfileJSON),enrollment=JSON.parse(h.importInput.newEnrollmentJSON);profile.agents[0].providerKind='kimi';enrollment.agents[0].providerKind='kimi';h.importInput.newProfileJSON=JSON.stringify(profile);h.importInput.newEnrollmentJSON=JSON.stringify(enrollment);h.importInput.newBinding.profileDigest=digest(h.importInput.newProfileJSON);
+ await assert.rejects(h.api.importObserverIdentityCarryover(h.importInput),{message:'CARRYOVER_INVALID'});
+});
+test('old source state changed during import is detected with no claimed success or hidden overwrite',async t=>{
+ const f=await exported(t);let changed=false;const io={...fs,async rename(a,b){await fs.rename(a,b);if(String(b)===join(f.newDir,'state.json')){changed=true;await fs.appendFile(join(f.oldDir,'state.json'),'\n');}}};
+ await assert.rejects(f.api.importObserverIdentityCarryover(f.importInput,{io}),{message:'CARRYOVER_SOURCE_CHANGED'});assert.equal(changed,true);
+ assert.equal(await fs.readFile(join(f.oldDir,'state.json'),'utf8'),f.oldBytes+'\n');
+ const dest=await fs.readFile(join(f.newDir,'state.json'),'utf8');await assert.rejects(f.api.importObserverIdentityCarryover(f.importInput),{message:'CARRYOVER_SOURCE_CHANGED'});assert.equal(await fs.readFile(join(f.newDir,'state.json'),'utf8'),dest);
+});
