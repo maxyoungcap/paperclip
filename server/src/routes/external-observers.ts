@@ -5,9 +5,10 @@ import { assertAuthenticated, assertInstanceAdmin, assertCompanyAccess } from '.
 import { badRequest, payloadTooLarge } from '../errors.js';
 import { externalObserverService } from '../services/external-observers/index.js';
 import { MAX_BATCH_BYTES } from '../services/external-observers/validation.js';
+import { capacityEvidenceServiceFromDb, type CapacityEvidenceService } from '../services/org-chart/capacity-evidence.js';
 /** Strict initial audience: no agent-key or nonadministrator observer transport. */
-export function externalObserverRoutes(db: Db) {
-  const router = Router(), service = externalObserverService(db);
+export function externalObserverRoutes(db: Db, options: { capacityEvidence?: CapacityEvidenceService } = {}) {
+  const router = Router(), service = externalObserverService(db), capacity = options.capacityEvidence ?? capacityEvidenceServiceFromDb(db);
   function access(req: Request) {
     assertAuthenticated(req); assertInstanceAdmin(req);
     const parsed = z.uuid().safeParse(req.params.companyId);
@@ -25,6 +26,16 @@ export function externalObserverRoutes(db: Db) {
     res.json(await service.reconcile(companyId, id(req, 'sourceId'), req.body, (req as Request & { rawBody?: Buffer }).rawBody, req.actor.userId ?? 'instance-admin'));
   });
   router.get('/companies/:companyId/org-observers/:sourceId/status', async (req, res) => { res.json(await service.status(access(req), id(req, 'sourceId'))); });
+  // Read-only local capacity evidence. Registered BEFORE the generic detail so
+  // the exact path wins. The audience is exactly the existing observer chain in
+  // access(): authenticated board actor whose server-asserted source is
+  // 'local_implicit' OR isInstanceAdmin is true (assertInstanceAdmin), plus the
+  // existing mandatory company access. No redundant flag-only predicate: a
+  // legitimate local operator must not be rejected, and 401/403 are raised
+  // before any snapshot IO and never carry counts.
+  router.get('/companies/:companyId/org-observers/:sourceId/capacity-evidence', async (req, res) => {
+    res.json(await capacity.read(access(req), id(req, 'sourceId')));
+  });
   router.get('/companies/:companyId/org-observers/:sourceId', async (req, res) => { res.json(await service.detail(access(req), id(req, 'sourceId'))); });
   router.get('/companies/:companyId/org-observers/:sourceId/agents/:externalAgentId', async (req, res) => { res.json(await service.detail(access(req), id(req, 'sourceId'), id(req, 'externalAgentId'))); });
   router.post('/companies/:companyId/org-observers/:sourceId/batches', async (req, res) => {

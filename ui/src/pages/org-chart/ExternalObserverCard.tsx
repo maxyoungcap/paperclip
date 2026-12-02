@@ -4,6 +4,7 @@ import { Card } from '../../components/ui/card';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '../../components/ui/sheet';
 import { formatDateTime } from '../../lib/utils';
 import { externalEvidence, type ExternalChartItem } from './use-external-observers';
+import { CapacityEvidencePanel } from './CapacityEvidencePanel';
 
 const labels = { working: 'Working', coordinating: 'Coordinating', starting: 'Starting', returned: 'Returned', limited: 'Limited', stopped: 'Stopped', unknown: 'Unknown' };
 const routeLabels = { subscription_lane: 'Subscription lane (configured route)', api_lane: 'API lane (configured route)', unknown: 'Not reported' };
@@ -67,6 +68,7 @@ export function ExternalObserverDetails({ item, onClose, returnFocus }: { item: 
           <p>Terminal evidence: {o.evidence.terminal?.kind ?? 'Not attributable'}</p></>}
         {item.source.capacity.state === 'full' && <p>Observer storage capacity reached; further evidence has not been accepted.</p>}
       </section>
+      <CapacityEvidencePanel sourceId={item.source.sourceId} collectorEpoch={item.source.collectorEpoch} />
       <section aria-label="External source task links"><h3 className="font-semibold">Last recorded external assignments</h3>
         {o?.assignments.length ? <ul className="mt-2 space-y-2">{o.assignments.map(task => <li key={`${task.sourceKey}:${task.projectKey}:${task.ticketId}`}><ExternalTask task={task} /> · {task.state}</li>)}</ul>
           : <p>No assignment recorded. This does not prove there is no private work.</p>}
