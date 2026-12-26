@@ -12,9 +12,9 @@ import type { ChartHierarchyNode } from './layout';
 
 export interface ExternalChartItem { source: ExternalObserverSourceProjection['source']; agent: ExternalObserverAgentProjection; ready: boolean }
 export const externalNodeKey = (sourceId: string, agentId: string) => `external:${sourceId}:${agentId}`;
-const denied = (error: unknown) => !!error && typeof error === 'object' && 'status' in error && [401, 403].includes(Number(error.status));
+export const denied = (error: unknown) => !!error && typeof error === 'object' && 'status' in error && [401, 403].includes(Number(error.status));
 const invalidationEvents = new Set(['activity.logged', 'agent.status', 'agent.runtime_state.updated']);
-function observerAuthority(companyId: string | null, userId: string | null, access: CurrentBoardAccess | undefined) {
+export function observerAuthority(companyId: string | null, userId: string | null, access: CurrentBoardAccess | undefined) {
   if (!companyId || !access || (userId ? access.userId !== userId : access.source !== 'local_implicit')) return false;
   // Exact SERVER source follows the existing native local_trusted boundary.
   return access.source === 'local_implicit' || (access.isInstanceAdmin === true && access.companyIds.includes(companyId));
