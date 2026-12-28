@@ -672,6 +672,10 @@ export const queryKeys = {
     invite: (token: string) => ["access", "invite", token] as const,
     currentBoardAccess: ["access", "current-board-access"] as const,
   },
+  externalObservers: {
+    capacityEvidence: (userId: string | null, companyId: string, sourceId: string, collectorEpoch: string) =>
+      ["external-observers", userId, companyId, "capacity-evidence", sourceId, collectorEpoch] as const,
+  },
   auth: {
     session: ["auth", "session"] as const,
   },

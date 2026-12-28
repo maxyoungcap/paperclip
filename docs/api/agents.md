@@ -276,3 +276,51 @@ Any other value returns `422`. Only the current content is kept for a save
 record. When a save's content is no longer current, a read of that save returns
 `404` with code `INSTRUCTION_REVISION_CONTENT_NOT_RETAINED`. The save stays in
 the history list.
+
+## Live org chart evidence
+
+```http
+GET /api/companies/{companyId}/org-live?days=7
+GET /api/companies/{companyId}/org-live/{agentId}?days=7&taskType=build
+```
+
+`days` is `1`, `7` (default), or `30`. The chart read batches per-agent live
+status, runner capacity, active task summaries, advisory availability, and recorded
+first-pass/return aggregates. The detail read adds assignments, review decisions,
+execution contributions, activity, task-type choices, and evidence coverage notes.
+`taskType` filters the detailed metrics and assignment evidence; all recorded type
+choices remain available. Timeline entries carry `runAgentId` for run links,
+including reviews submitted by another agent. Entries without a recorded run
+owner do not provide a run link. Timestamps are epoch milliseconds.
+
+Reads require company telemetry and agent read access and preserve existing task,
+project and run privacy. Restricted task/run identifiers and titles are omitted.
+Missing review/eligibility evidence is unknown rather than zero. Forecasts require
+five surviving comparable execution samples and include evaluation time and basis.
+Queue uncertainty, stale evidence, blockers, and missing samples produce a reason
+instead of a forecast. These endpoints never invoke, interrupt or assign work.
+
+```http
+POST /api/companies/{companyId}/org-live/reviews/{taskId}
+Content-Type: application/json
+
+{"runId":"submitted-successful-run-uuid","outcome":"accepted"}
+```
+
+`outcome` is `accepted` or `changes_requested`. Existing task read and mutation
+permissions are required. The successful, finished run must belong to the task
+and company. Submitter, reviewer and timestamps are assigned by the server;
+callers cannot supply them. The response is 201 for a new record or 200 for an
+identical replay. A conflicting outcome or an attempt with a pending or resolved
+native completion review returns 409. Invalid run/task association or an
+unfinished run returns 422.
+
+A task lock, unique attempt constraint and transactional audit entry make repeated
+requests idempotent. Recording a review saves evidence without changing task
+status, assignee, or execution. Attributable native completion reviews are reused
+without a duplicate explicit record. If native evidence arrives after a manual
+fallback, the native outcome is authoritative for that attempt in read metrics;
+the manual audit record is retained. Other older outcomes lacking a submitted
+attempt association remain unknown. Source/history limits and incomplete revision
+cycles are reported in `coverage` and `metrics.reworkCoverage`; incomplete totals
+are withheld. See `doc/live-agent-org-chart.md` for estimator and metric definitions.

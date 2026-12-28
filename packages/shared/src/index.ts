@@ -3191,3 +3191,10 @@ export { antigravitySwarmAvailable, antigravitySwarmWorkModeAllows, isAntigravit
 export * from "./cloud-inference.js";
 export * from "./upstream-failure-codes.js";
 export * from "./headless/index.js";
+export { recordOrgReviewSchema } from './validators/org-chart.js';
+export type { OrgAvailability, OrgAgentOperations, OrgWorkMetrics, OrgAssignment, OrgLiveAgent, OrgReview, OrgLiveChart, OrgAgentDetail } from './types/org-chart.js';
+export type { ExternalAssignment, ExternalObservation, ExternalObservationBatch } from './types/external-observer.js';
+export type { AgentCapacityEvidence, CapacityEvidenceResponse } from './types/agent-capacity-evidence.js';
+export { externalAssignmentSchema, externalObservationSchema, externalObservationBatchSchema, externalObserverRosterAgentSchema, externalObserverRosterReconcileSchema } from './validators/external-observer.js';
+export { agentCapacityEvidenceSchema, capacityEvidenceResponseSchema } from './validators/agent-capacity-evidence.js';
+export type { ExternalObserverEnrollmentInput, ExternalObserverSourceStatus, ExternalObserverEnrollmentResponse, ExternalObserverObservationProjection, ExternalObserverAgentProjection, ExternalObserverSourceProjection, ExternalObserverAgentDetail, ExternalObserverBatchResponse, ExternalObserverRosterRequest, ExternalObserverRoster, ExternalObserverRosterReconcileResponse } from './types/external-observer-api.js';

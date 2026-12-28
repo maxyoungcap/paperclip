@@ -53,6 +53,8 @@ import { createPublicMcpEvents, type PublicMcpEvents } from "./services/public-m
 import { publicMcpIngressRoutes, publicMcpManagementRoutes } from "./routes/public-mcp.js";
 import { agentAvatarRoutes } from "./routes/agent-avatars.js";
 import { decisionModelRoutes } from "./routes/decision-models.js";
+import { orgChartRoutes } from "./routes/org-chart.js";
+import { externalObserverRoutes } from "./routes/external-observers.js";
 import { agentObservabilityRoutes } from "./routes/agent-observability.js";
 import { aiConnectionRoutes } from "./routes/ai-connections.js";
 import { taskWorkspaceRoutes } from "./routes/task-workspaces.js";
@@ -946,6 +948,8 @@ export async function createApp(
     null;
   api.use(costRoutes(db, { pluginWorkerManager: workerManager }));
   api.use(activityRoutes(db));
+  api.use(orgChartRoutes(db));
+  api.use(externalObserverRoutes(db));
   api.use(dashboardRoutes(db));
   api.use(attentionRoutes(db, {
     pluginWorkerManager: workerManager,
