@@ -54,6 +54,7 @@ export function useCapacityEvidence(companyId: string | null, sourceId: string |
   }, [client, scopeKey]);
   const [deniedScope, setDeniedScope] = useState<string | null>(null);
   const [rechecking, setRechecking] = useState(false);
+  const [refreshFailureScope, setRefreshFailureScope] = useState<string | null>(null);
   const currentContext = useRef({ scopeKey, userId: identity.userId, current: identity.current, settled: identity.settled });
   currentContext.current = { scopeKey, userId: identity.userId, current: identity.current, settled: identity.settled };
   useEffect(() => { setRechecking(false); }, [scopeKey]);
@@ -101,22 +102,28 @@ export function useCapacityEvidence(companyId: string | null, sourceId: string |
   return {
     eligible, forbidden, rechecking, refreshing: rechecking || query.isFetching,
     loading: eligible && !forbidden && query.isPending,
-    failed: eligible && !forbidden && query.isError,
+    failed: eligible && !forbidden && (query.isError || refreshFailureScope === scopeKey),
     response, evidence: projected,
     withheldReason: expired ? 'snapshot_stale' : response?.reason,
     retry: async () => {
       if (rechecking) return;
       setRechecking(true);
+      setRefreshFailureScope(null);
       try {
         // A denial latch cannot be cleared using cached authorization. Re-read
         // the current board boundary first, retaining private-data withholding.
         const refreshed = await access.refetch();
         const context = currentContext.current;
-        if (context.scopeKey !== scopeKey || !context.current || !context.settled || refreshed.isSuccess !== true || refreshed.error
-          || !observerAuthority(companyId, context.userId, refreshed.data)) return;
+        if (context.scopeKey !== scopeKey || !context.current || !context.settled) return;
+        if (refreshed.isSuccess !== true || refreshed.error || !observerAuthority(companyId, context.userId, refreshed.data)) {
+          setRefreshFailureScope(scopeKey);
+          return;
+        }
         if (forbidden) client.removeQueries({ queryKey: prefix });
         setDeniedScope(null);
-        void client.invalidateQueries({ queryKey: prefix });
+        await client.invalidateQueries({ queryKey: prefix });
+      } catch {
+        if (currentContext.current.scopeKey === scopeKey) setRefreshFailureScope(scopeKey);
       } finally { if (currentContext.current.scopeKey === scopeKey) setRechecking(false); }
     },
   };

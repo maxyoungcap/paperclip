@@ -25,7 +25,7 @@ export function CapacityEvidencePanel({ sourceId, collectorEpoch }: { sourceId: 
   return <section aria-label="Local capacity evidence (partial)" data-capacity-evidence={sourceId} className="flex flex-col gap-2">
     <div className="flex items-center justify-between gap-2">
       <h3 className="font-semibold">Local capacity evidence (partial)</h3>
-      {capacity.eligible && !capacity.forbidden && <Button type="button" variant="ghost" size="sm" disabled={capacity.loading || capacity.refreshing} onClick={capacity.retry}>Refresh evidence</Button>}
+      {capacity.eligible && !capacity.forbidden && <Button type="button" variant="ghost" size="sm" disabled={capacity.loading || capacity.refreshing} onClick={capacity.retry}>{capacity.refreshing && !capacity.loading ? 'Refreshing…' : 'Refresh evidence'}</Button>}
     </div>
     {capacity.forbidden ? <p>Local capacity evidence access denied. <button className="underline" disabled={capacity.rechecking} onClick={capacity.retry}>Recheck access</button></p>
       : capacity.loading ? <p>Loading local capacity evidence…</p>

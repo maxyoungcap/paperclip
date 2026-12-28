@@ -173,6 +173,23 @@ describe('local capacity evidence panel in the existing org chart', () => {
     expect(vi.mocked(externalObserversApi.capacityEvidence).mock.calls.length).toBe(before + 1);
   });
 
+  it('reports a failed access recheck instead of silently leaving old values after Refresh', async () => {
+    await render(); const dialog = await openDetails('one-worker');
+    const panel = dialog.querySelector('[data-capacity-evidence]')!;
+    expect(panel.textContent).toContain('2 of 4 receipts');
+    const before = vi.mocked(externalObserversApi.capacityEvidence).mock.calls.length;
+    vi.mocked(accessApi.getCurrentBoardAccess).mockRejectedValueOnce(Object.assign(new Error('Unavailable'), { status: 503 }));
+    const refresh = Array.from(panel.querySelectorAll('button')).find(b => b.textContent === 'Refresh evidence')!;
+    await act(async () => { refresh.click(); }); await flush(8);
+    expect(panel.querySelector('[role=alert]')?.textContent).toContain('could not be refreshed');
+    expect(panel.textContent).not.toContain('2 of 4 receipts');
+    expect(vi.mocked(externalObserversApi.capacityEvidence).mock.calls.length).toBe(before);
+    vi.mocked(externalObserversApi.capacityEvidence).mockResolvedValue(available(Date.now(), SOURCE_1, 3));
+    const retry = Array.from(panel.querySelectorAll('button')).find(b => b.textContent === 'Retry')!;
+    await act(async () => { retry.click(); }); await flush(8);
+    expect(panel.textContent).toContain('3 of 4 receipts');
+  });
+
   it('a 403 denies, purges cached values and shows denied latch; explicit recheck restores', async () => {
     await render();
     const dialog = await openDetails('one-worker');
