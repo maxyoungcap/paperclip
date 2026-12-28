@@ -1,3 +1,4 @@
+import { Button } from '../../components/ui/button';
 import { useCompany } from '../../context/CompanyContext';
 import { formatDateTime } from '../../lib/utils';
 import { capacityWithheldLabels, useCapacityEvidence } from './use-capacity-evidence';
@@ -22,7 +23,10 @@ export function CapacityEvidencePanel({ sourceId, collectorEpoch }: { sourceId: 
   if (!capacity.eligible && !capacity.forbidden) return null;
   const e = capacity.evidence;
   return <section aria-label="Local capacity evidence (partial)" data-capacity-evidence={sourceId} className="flex flex-col gap-2">
-    <h3 className="font-semibold">Local capacity evidence (partial)</h3>
+    <div className="flex items-center justify-between gap-2">
+      <h3 className="font-semibold">Local capacity evidence (partial)</h3>
+      {capacity.eligible && !capacity.forbidden && <Button type="button" variant="ghost" size="sm" disabled={capacity.loading || capacity.refreshing} onClick={capacity.retry}>Refresh evidence</Button>}
+    </div>
     {capacity.forbidden ? <p>Local capacity evidence access denied. <button className="underline" disabled={capacity.rechecking} onClick={capacity.retry}>Recheck access</button></p>
       : capacity.loading ? <p>Loading local capacity evidence…</p>
       : capacity.failed ? <span role="alert">Local capacity evidence could not be refreshed. Values are unknown. <button className="underline" onClick={capacity.retry}>Retry</button></span>
@@ -35,7 +39,7 @@ export function CapacityEvidencePanel({ sourceId, collectorEpoch }: { sourceId: 
         <p data-capacity-native>{e.nativeOccupied ? `Native occupied witness: ${e.nativeOccupied.occupied} of 4 (fresh recorded witness, expires ${recordedAt(e.nativeOccupied.expiresAt)})` : `Native occupied: Unknown — ${nativeReasonLabels[e.nativeReason] ?? e.nativeReason}`}</p>
         <p className="text-muted-foreground">Scope: partial manager capture · paused tasks {e.holds.pausedTaskIds.join(', ') || 'none'} · closed scope: no</p>
         <p className="text-muted-foreground">Recorded: {recordedAt(e.sampledAt)} · expires {recordedAt(e.expiresAt)}. Observer storage capacity above is separate.</p>
-      </> : <p data-capacity-withheld>{capacityWithheldLabels[capacity.response?.reason ?? ''] ?? 'Local capacity evidence unavailable'}; every value is Unknown — never zero, free or working.</p>}
+      </> : <p data-capacity-withheld>{capacityWithheldLabels[capacity.withheldReason ?? ''] ?? 'Local capacity evidence unavailable'}; every value is Unknown — never zero, free or working.</p>}
     <p className="text-xs text-muted-foreground">Read-only recorded evidence. It grants no authority and proves nothing about unobserved workers.</p>
   </section>;
 }

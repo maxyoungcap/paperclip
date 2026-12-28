@@ -150,10 +150,29 @@ describe('local capacity evidence panel in the existing org chart', () => {
     await flush(4);
     expect(panel.textContent).not.toContain('of 4 receipts');
     expect(panel.textContent).toContain('every value is Unknown');
+    expect(panel.textContent).toContain('Local capacity evidence has expired');
     expect(container.querySelector('[data-testid="org-chart-card-layer"]')!.getAttribute('style')).toBe(camera);
     expect(container.querySelector('[aria-label="Agent status summary"]')!.textContent).toBe(native);
     expect(vi.mocked(externalObserversApi.capacityEvidence).mock.calls.length).toBe(calls);
   });
+  it('lets the operator refresh expired evidence without reopening the dialog or polling', async () => {
+    const now = Date.now(); vi.useFakeTimers(); vi.setSystemTime(now);
+    vi.mocked(externalObserversApi.capacityEvidence).mockResolvedValue(available(now - 44_500, SOURCE_1, 2));
+    await render();
+    const dialog = await openDetails('one-worker');
+    await act(async () => { await vi.advanceTimersByTimeAsync(501); }); await flush(4);
+    const panel = dialog.querySelector('[data-capacity-evidence]')!;
+    expect(panel.textContent).toContain('has expired');
+    const refresh = Array.from(panel.querySelectorAll('button')).find(b => b.textContent === 'Refresh evidence');
+    expect(refresh).toBeDefined();
+    const before = vi.mocked(externalObserversApi.capacityEvidence).mock.calls.length;
+    vi.mocked(externalObserversApi.capacityEvidence).mockResolvedValue(available(Date.now(), SOURCE_1, 3));
+    await act(async () => { refresh!.click(); }); await flush(8);
+    expect(panel.textContent).toContain('3 of 4 receipts');
+    expect(panel.textContent).not.toContain('has expired');
+    expect(vi.mocked(externalObserversApi.capacityEvidence).mock.calls.length).toBe(before + 1);
+  });
+
   it('a 403 denies, purges cached values and shows denied latch; explicit recheck restores', async () => {
     await render();
     const dialog = await openDetails('one-worker');

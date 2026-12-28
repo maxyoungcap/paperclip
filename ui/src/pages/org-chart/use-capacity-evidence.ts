@@ -94,14 +94,16 @@ export function useCapacityEvidence(companyId: string | null, sourceId: string |
   }, [expiryKey, clockVersion]);
 
   const now = Date.now();
-  const projected = !evidence || now > evidence.expiresAt ? null
+  const expired = Boolean(evidence && now > evidence.expiresAt);
+  const projected = !evidence || expired ? null
     : evidence.nativeOccupied && now > evidence.nativeOccupied.expiresAt
       ? { ...evidence, nativeOccupied: null, nativeReason: 'stale_native_witness' as const } : evidence;
   return {
-    eligible, forbidden, rechecking,
+    eligible, forbidden, rechecking, refreshing: rechecking || query.isFetching,
     loading: eligible && !forbidden && query.isPending,
     failed: eligible && !forbidden && query.isError,
     response, evidence: projected,
+    withheldReason: expired ? 'snapshot_stale' : response?.reason,
     retry: async () => {
       if (rechecking) return;
       setRechecking(true);
